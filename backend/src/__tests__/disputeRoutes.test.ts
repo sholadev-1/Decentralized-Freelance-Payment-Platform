@@ -199,16 +199,26 @@ const jobRow = () => ({
   freelancer: { stellarAddress: FREELANCER },
 });
 
-async function post(path: string, address: string, body: unknown = {}) {
+async function post(
+  path: string,
+  address: string,
+  body: unknown = {},
+  extraHeaders: Record<string, string> = {},
+) {
   const res = await fetch(`${baseUrl}/api/disputes${path}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${await tokenFor(address)}`,
+      ...extraHeaders,
     },
     body: JSON.stringify(body),
   });
-  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  return {
+    status: res.status,
+    headers: res.headers,
+    body: (await res.json()) as Record<string, unknown>,
+  };
 }
 
 async function get(path: string) {
@@ -381,6 +391,11 @@ describe("POST /api/disputes/:id/sync", () => {
 describe("POST /api/disputes/:id/resolve", () => {
   const split = { clientShare: 2.5, freelancerShare: 0 };
 
+  beforeEach(async () => {
+    const { clearIdempotencyCache } = await import("../middleware/idempotency");
+    clearIdempotencyCache();
+  });
+
   it("refuses while the dispute has no on-chain id, and says what to call", async () => {
     h.dispute.findUnique.mockResolvedValue(disputeRow());
 
@@ -477,6 +492,60 @@ describe("POST /api/disputes/:id/resolve", () => {
 
     expect(res.status).toBe(403);
     expect(builtTxs).toHaveLength(0);
+  });
+
+  it.each(["RESOLVED", "REFUNDED"])(
+    "refuses to resolve a terminal %s dispute without building or updating",
+    async (status) => {
+      h.dispute.findUnique.mockResolvedValue(disputeRow({ onChainId: 3n, status }));
+
+      const res = await post("/dispute_1/resolve", ARBITRATOR, split);
+
+      expect(res.status).toBe(409);
+      const errBody = res.body as { error?: { message?: string } | string };
+      expect(String(typeof errBody.error === "object" ? errBody.error?.message : errBody.error)).toMatch(
+        /already resolved/i,
+      );
+      expect(builtTxs).toHaveLength(0);
+      expect(h.dispute.update).not.toHaveBeenCalled();
+    },
+  );
+
+  it("replays the same response for a duplicate Idempotency-Key without rebuilding or updating twice", async () => {
+    h.dispute.findUnique.mockResolvedValue(disputeRow({ onChainId: 3n }));
+    h.dispute.update.mockResolvedValue(disputeRow({ onChainId: 3n, status: "UNDER_REVIEW" }));
+    const headers = { "Idempotency-Key": "resolve-dispute-key-1" };
+
+    const first = await post("/dispute_1/resolve", ARBITRATOR, split, headers);
+    const second = await post("/dispute_1/resolve", ARBITRATOR, split, headers);
+
+    expect(first.status).toBe(200);
+    expect(first.headers.get("idempotent-replay")).toBeNull();
+    expect(second.status).toBe(200);
+    expect(second.headers.get("idempotent-replay")).toBe("true");
+    expect(second.body).toEqual(first.body);
+    expect(builtTxs).toHaveLength(1);
+    expect(h.dispute.update).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects an Idempotency-Key reused with different shares with 422", async () => {
+    h.dispute.findUnique.mockResolvedValue(disputeRow({ onChainId: 3n }));
+    h.dispute.update.mockResolvedValue(disputeRow({ onChainId: 3n, status: "UNDER_REVIEW" }));
+    const headers = { "Idempotency-Key": "resolve-dispute-key-2" };
+
+    const first = await post("/dispute_1/resolve", ARBITRATOR, split, headers);
+    const conflict = await post(
+      "/dispute_1/resolve",
+      ARBITRATOR,
+      { clientShare: 1, freelancerShare: 1 },
+      headers,
+    );
+
+    expect(first.status).toBe(200);
+    expect(conflict.status).toBe(422);
+    expect((conflict.body.error as { code?: string })?.code).toBe("IDEMPOTENCY_CONFLICT");
+    expect(builtTxs).toHaveLength(1);
+    expect(h.dispute.update).toHaveBeenCalledTimes(1);
   });
 });
 

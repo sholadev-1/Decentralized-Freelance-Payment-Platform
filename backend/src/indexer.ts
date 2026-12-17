@@ -70,7 +70,12 @@ import {
 } from "./lib/notifications";
 import { invalidateFreelancerDirectory } from "./lib/cache";
 import { dispatchWebhooksForEvent } from "./lib/webhooks";
-import { checkIndexerLagAlert } from "./lib/alerts";
+import { checkIndexerLagAlert, checkRetentionWindowAlert, type RetentionGapInfo } from "./lib/alerts";
+import { IndexerLeaseManager, createPrismaLeaseStore } from "./lib/indexerLease";
+import {
+  buildApprovalProgress,
+  mapChainDisputeStatus,
+} from "./lib/disputeStatus";
 
 /** Re-exported for callers (and tests) that work with raw contract events. */
 export type { ContractEventLike } from "./lib/events";
@@ -88,7 +93,7 @@ const MAX_ERROR_LENGTH = 500;
  * inside the window: a fresh cursor of 0, and a cursor older than the window
  * (the indexer was down for longer than the RPC retains history).
  */
-const RPC_LEDGER_WINDOW = 120_960;
+export const RPC_LEDGER_WINDOW = 120_960;
 
 /**
  * Where a fresh indexer starts. It cannot backfill from genesis, so it begins
@@ -161,6 +166,10 @@ export interface SorobanEventSource {
 export interface CursorStore {
   get(): Promise<number>;
   set(ledger: number): Promise<void>;
+  /** Record the event that blocks cursor advancement (#504). */
+  markFailed?(event: ContractEventLike, error: unknown): Promise<void>;
+  /** Clear failure metadata after a poll processes everything safely. */
+  clearFailed?(): Promise<void>;
 }
 
 /**
@@ -173,14 +182,45 @@ export interface CursorStore {
 export interface IndexerStore {
   job: Pick<PrismaClient["job"], "findUnique" | "update" | "updateMany">;
   milestone: Pick<PrismaClient["milestone"], "update" | "updateMany">;
-  dispute: Pick<PrismaClient["dispute"], "updateMany" | "upsert" | "findUnique">;
-  /** Persisted arbitrator approvals (#519); optional so old test stores still work. */
-  disputeApproval?: Pick<PrismaClient["disputeApproval"], "upsert">;
+  dispute: Pick<PrismaClient["dispute"], "updateMany" | "upsert"> & {
+    findFirst?(args: any): Promise<any>;
+    findUnique?(args: any): Promise<any>;
+    findMany?(args: any): Promise<any>;
+    update?(args: any): Promise<any>;
+  };
   /** Rating slice, shaped like `RatedStores` so `applyRatedEvent` accepts it. */
   user: RatedStores["user"];
   rating: RatedStores["rating"];
   chainEvent?: Pick<PrismaClient["chainEvent"], "upsert">;
   webhookSubscription?: Pick<PrismaClient["webhookSubscription"], "findMany">;
+  // Optional newer models so narrow test fakes remain valid (#501-#504).
+  disputeConfigState?: {
+    findUnique?(args: any): Promise<any>;
+    upsert?(args: any): Promise<any>;
+    update?(args: any): Promise<any>;
+  };
+  configEvent?: {
+    upsert?(args: any): Promise<any>;
+    create?(args: any): Promise<any>;
+  };
+  disputeApproval?: {
+    upsert?(args: any): Promise<any>;
+    create?(args: any): Promise<any>;
+    deleteMany?(args: any): Promise<any>;
+  };
+  disputeFindMany?: (...args: any[]) => Promise<any>;
+  milestoneRelease?: {
+    upsert?(args: any): Promise<any>;
+    create?(args: any): Promise<any>;
+  };
+  indexerProcessedEvent?: {
+    findUnique?(args: any): Promise<any>;
+    upsert?(args: any): Promise<any>;
+    create?(args: any): Promise<any>;
+  };
+  notification?: Pick<PrismaClient["notification"], "create"> & {
+    findUnique?(args: any): Promise<any>;
+  };
 }
 
 export function startIndexer() {
@@ -216,16 +256,36 @@ export function startIndexer() {
   // The poll currently running, if any; `stop()` awaits it.
   let inFlight: Promise<void> | null = null;
 
+  // Leader election per network/contract (#504). `IndexerLeaseManager` reports
+  // leadership unconditionally when the lease model is unavailable (narrow
+  // unit-test mocks), preserving the single-process behaviour.
+  const leaseManager = new IndexerLeaseManager({
+    store: createPrismaLeaseStore(prisma),
+    network: config.STELLAR_NETWORK,
+    contractIds: CONTRACT_IDS,
+    ttlMs: config.INDEXER_LEASE_TTL_MS,
+    heartbeatMs: Math.min(config.INDEXER_LEASE_HEARTBEAT_MS, Math.max(250, Math.floor(config.INDEXER_LEASE_TTL_MS / 2))),
+    log: (message) => console.warn(message),
+  });
+
   const tick = () => {
     // `poll()` catches its own errors, so this only guards against overlap:
     // one poll at a time keeps two writers off the same cursor row.
     if (stopped || inFlight) return;
+    if (leaseManager.usesLease && !leaseManager.isLeader) return;
     inFlight = poll().finally(() => {
       inFlight = null;
     });
   };
 
-  tick();
+  if (leaseManager.usesLease) {
+    leaseManager.start();
+    void leaseManager.acquire().then((isLeader) => {
+      if (isLeader) tick();
+    });
+  } else {
+    tick();
+  }
   const timer = setInterval(tick, config.INDEXER_POLL_INTERVAL_MS);
   const retryWorker = startDeadLetterRetryWorker();
 
@@ -233,7 +293,7 @@ export function startIndexer() {
     stop: async () => {
       stopped = true;
       clearInterval(timer);
-      await Promise.all([inFlight, retryWorker.stop()]);
+      await Promise.all([inFlight, leaseManager.stop(), retryWorker.stop()]);
     },
   };
 }
@@ -246,13 +306,34 @@ async function poll() {
       update: {},
     });
 
+    let failedMeta: { eventId: string; ledger: number; error: string } | null = null;
     const cursor: CursorStore = {
       get: async () => row.lastLedger,
       set: async (ledger) => {
         await prisma.indexerCursor.update({
           where: { id: CURSOR_ID },
-          data: { lastLedger: ledger },
+          data: {
+            lastLedger: ledger,
+            lastSafeLedger: failedMeta ? Math.min(ledger, failedMeta.ledger - 1) : ledger,
+            ...(failedMeta
+              ? {
+                  failedEventId: failedMeta.eventId,
+                  failedLedger: failedMeta.ledger,
+                  lastError: failedMeta.error,
+                }
+              : { failedEventId: null, failedLedger: null, lastError: null }),
+          },
         });
+      },
+      markFailed: async (event, error) => {
+        failedMeta = {
+          eventId: deadLetterKey(event),
+          ledger: event.ledger,
+          error: (error instanceof Error ? error.message : String(error)).slice(0, MAX_ERROR_LENGTH),
+        };
+      },
+      clearFailed: async () => {
+        failedMeta = null;
       },
     };
 
@@ -337,12 +418,51 @@ async function chainTip(source: SorobanEventSource): Promise<number | null> {
  * `dispatch` and `onError` are injectable so the cursor/decoding/dead-letter
  * logic is testable without a chain or database.
  */
+export interface RetentionGap {
+  cursorLedger: number;
+  earliestAvailableLedger: number;
+  latestLedger: number;
+  gapLedgers: number;
+}
+
+/** Detect that the cursor fell behind the RPC's rolling event window (#504). */
+export function getRetentionGap(
+  cursorLedger: number,
+  latestLedger: number,
+  window: number = RPC_LEDGER_WINDOW,
+): RetentionGap | null {
+  if (cursorLedger <= 0) return null;
+  const earliestAvailableLedger = Math.max(1, latestLedger - window + 1);
+  const nextDesired = cursorLedger + 1;
+  if (nextDesired >= earliestAvailableLedger) return null;
+  return {
+    cursorLedger,
+    earliestAvailableLedger,
+    latestLedger,
+    gapLedgers: earliestAvailableLedger - nextDesired,
+  };
+}
+
+/**
+ * Fetch and process events for the given contracts, then advance the cursor.
+ *
+ * `dispatch` and `onError` are injectable so the cursor/decoding/dead-letter
+ * logic is testable without a chain or database.
+ *
+ * Issue #504: a failed event is dead-lettered and retried, but the cursor is
+ * NOT advanced past its ledger. Later events in the batch can still be
+ * attempted (their handlers are idempotent), yet on the next poll the replay
+ * window starts at the failed event so no state change is silently skipped.
+ */
 export async function processContractEvents(
   source: SorobanEventSource,
   cursor: CursorStore,
   contractIds: string[],
   dispatch: (event: ContractEventLike) => Promise<void> = dispatchEvent,
   onError: (event: ContractEventLike, error: unknown) => Promise<void> = recordDeadLetter,
+  options: {
+    alertRetentionGap?: (gap: RetentionGapInfo) => Promise<unknown>;
+  } = {},
 ): Promise<number> {
   const lastLedger = await cursor.get();
   if (contractIds.length === 0) return lastLedger;
@@ -352,9 +472,30 @@ export async function processContractEvents(
   const filters = buildEventFilters(contractIds);
   if (filters.length === 0) return lastLedger;
 
+  // Retention-window check (#504): if the cursor is older than what the RPC
+  // still retains, the skipped ledgers cannot be replayed. Alert loudly
+  // rather than silently clamping to the earliest available ledger.
+  try {
+    const latestForGap = await chainTip(source);
+    if (latestForGap !== null) {
+      const gap = getRetentionGap(lastLedger, latestForGap);
+      if (gap) {
+        const alert = options.alertRetentionGap ?? ((g: RetentionGapInfo) => checkRetentionWindowAlert(g));
+        try {
+          await alert(gap);
+        } catch (alertErr) {
+          console.error("[indexer] retention gap alert failed:", alertErr);
+        }
+      }
+    }
+  } catch {
+    // A tip failure must not stop event processing.
+  }
+
   let currentStartLedger: number | undefined = await resolveStartLedger(source, lastLedger);
   let currentCursor: string | undefined = undefined;
   let maxLatestLedger = lastLedger;
+  const failed: Array<{ event: ContractEventLike; error: unknown }> = [];
 
   while (true) {
     const res = await source.getEvents({
@@ -369,9 +510,10 @@ export async function processContractEvents(
       try {
         await dispatch(event);
       } catch (err) {
-        // One bad event must not block the rest of the batch.
+        // One bad event must not block the rest of the batch, but it does block
+        // the cursor: durable replay ownership lives in the dead-letter row.
         console.error(`[indexer] failed to process event ${event.id ?? "?"}`, err);
-        // Recording the failure must never take the poller down with it.
+        failed.push({ event, error: err });
         try {
           await onError(event, err);
         } catch (storeErr) {
@@ -404,7 +546,24 @@ export async function processContractEvents(
     }
   }
 
-  // Advance only after every event across all pages has been attempted.
+  if (failed.length > 0) {
+    const firstFailed = failed.reduce((min, item) =>
+      item.event.ledger < min.event.ledger ? item : min,
+    );
+    const failedLedger = firstFailed.event.ledger;
+    // Never advance past the failed event (and never move backwards).
+    const safeLedger = Math.max(lastLedger, Math.min(maxLatestLedger, failedLedger - 1));
+    if (cursor.markFailed) {
+      await cursor.markFailed(firstFailed.event, firstFailed.error).catch(() => undefined);
+    }
+    await cursor.set(safeLedger);
+    return safeLedger;
+  }
+
+  if (cursor.clearFailed) {
+    await cursor.clearFailed().catch(() => undefined);
+  }
+  // Advance only after every event across all pages has been processed.
   const next = Math.max(lastLedger, maxLatestLedger);
   await cursor.set(next);
   return next;
@@ -504,6 +663,10 @@ export interface RetryDeadLettersOptions {
   baseBackoffMs?: number;
   now?: Date;
   store?: IndexerStore;
+  /** Replay ownership identity; defaults to a per-call random owner (#504). */
+  ownerId?: string;
+  /** Claims older than this are considered abandoned and may be taken over. */
+  claimTtlMs?: number;
 }
 
 /**
@@ -537,10 +700,34 @@ export async function retryDeadLetters(options?: RetryDeadLettersOptions): Promi
     return now.getTime() - row.lastSeenAt.getTime() >= backoffMs;
   });
 
+  const ownerId = options?.ownerId ?? `retry-${process.pid}-${now.getTime()}-${Math.random().toString(36).slice(2)}`;
+  const claimTtlMs = options?.claimTtlMs ?? 5 * 60_000;
+  const claimStaleBefore = new Date(now.getTime() - claimTtlMs);
+  const deadLetterModel = (prisma as any).indexerDeadLetter;
+  const supportsClaims = typeof deadLetterModel?.updateMany === "function";
+
   let succeeded = 0;
   let failed = 0;
 
   for (const row of eligible) {
+    // Durable replay ownership (#504): only the replica that atomically claims
+    // the dead letter may replay it. Expired claims from dead replicas can be
+    // taken over after claimTtlMs.
+    if (supportsClaims) {
+      try {
+        const claimed = await deadLetterModel.updateMany({
+          where: {
+            id: row.id,
+            OR: [{ claimedBy: null }, { claimedAt: { lt: claimStaleBefore } }],
+          },
+          data: { claimedBy: ownerId, claimedAt: now },
+        });
+        if ((claimed?.count ?? 0) === 0) continue;
+      } catch {
+        continue;
+      }
+    }
+
     try {
       const event = restoreDeadLetterEvent(row.eventPayload);
       await dispatchEvent(event, options?.store ?? prisma);
@@ -557,6 +744,7 @@ export async function retryDeadLetters(options?: RetryDeadLettersOptions): Promi
           attempts: nextAttempts,
           error: message,
           lastSeenAt: now,
+          ...(supportsClaims ? { claimedBy: null, claimedAt: null } : {}),
         },
       });
       if (nextAttempts >= maxAttempts) {
@@ -638,6 +826,14 @@ export const EVENT_TOPIC_FIELDS: Record<string, string[]> = {
   dispute_resolved: ["escrow_id"],
   approved: ["dispute_id"],
   rated: ["escrow_id"],
+  // Admin config events carry the signing admin in topic[1] (#501).
+  threshold_updated: ["admin"],
+  arbitrator_added: ["admin"],
+  arbitrator_removed: ["admin"],
+  code_updated: ["admin"],
+  dispute_contract_updated: ["admin"],
+  dispute_contract_proposed: ["admin"],
+  dispute_contract_cancelled: ["admin"],
 };
 
 /**
@@ -657,6 +853,21 @@ export async function dispatchEvent(
   const escrowId = eventEscrowId(event);
   if (escrowId !== null && data.escrow_id === undefined) {
     data.escrow_id = escrowId;
+  }
+
+  // Stable event identity for processed-event claims (#504). Replaying an
+  // event already applied leaves state, notifications and webhooks untouched.
+  const eventKey =
+    event.id ??
+    `${event.ledger}-${name}-${String(escrowId ?? data.dispute_id ?? data.admin ?? "none")}`;
+  const claims = store.indexerProcessedEvent;
+  if (claims?.findUnique) {
+    try {
+      const seen = await claims.findUnique({ where: { id: eventKey } });
+      if (seen) return;
+    } catch {
+      // Claim lookup is best-effort; idempotent handlers remain the backstop.
+    }
   }
 
   // Record the event itself (issue #72). Best-effort: history is derived data,
@@ -683,10 +894,10 @@ export async function dispatchEvent(
       await handleMilestonesUpdated(escrowId, data, store);
       break;
     case "milestone_released":
-      await handleMilestoneReleased(data, store as unknown as MilestoneReleaseStores);
+      await handleMilestoneReleased(data, store as unknown as MilestoneReleaseStores, event);
       break;
     case "milestone_reclaimed":
-      await handleMilestoneReclaimed(data, store as unknown as MilestoneSettlementStores);
+      await handleMilestoneReclaimed(data, store as unknown as MilestoneSettlementStores, event);
       break;
     case "cancelled":
       await handleCancelled(escrowId, store as unknown as CancelledStores);
@@ -696,7 +907,7 @@ export async function dispatchEvent(
       break;
     case "resolved":
     case "dispute_resolved":
-      await handleResolved(escrowId, store);
+      await handleResolved(escrowId, store, data, event);
       break;
     case "refunded":
       await handleRefunded(store as unknown as DisputeLifecycleStores, data);
@@ -705,17 +916,47 @@ export async function dispatchEvent(
       await handleRaised(store as unknown as DisputeLifecycleStores, data);
       break;
     case "approved":
-      await handleApproved(store as unknown as ApprovalStores, data, event);
+      await handleApproved(data, store, event);
+      break;
+    case "threshold_updated":
+      await handleThresholdUpdated(data, store, event);
+      break;
+    case "arbitrator_added":
+      await handleArbitratorAdded(data, store, event);
+      break;
+    case "arbitrator_removed":
+      await handleArbitratorRemoved(data, store, event);
+      break;
+    case "code_updated":
+    case "dispute_contract_updated":
+    case "dispute_contract_proposed":
+    case "dispute_contract_cancelled":
+      await handleContractConfigEvent(name, data, store, event);
       break;
     case "rated":
       await handleRated(escrowId, data, store);
       break;
     default:
-      // milestones_updated / dispute_contract_updated do not
-      // change indexed job state — dispute_contract_updated is an admin
-      // contract-config rotation (audited on-chain via getEvents), and no
-      // Job row is affected by it.
       break;
+  }
+
+  if (claims) {
+    try {
+      const claimData = {
+        id: eventKey,
+        ledger: event.ledger,
+        eventName: name,
+      };
+      if (claims.upsert) {
+        await claims.upsert({ where: { id: eventKey }, create: claimData, update: {} });
+      } else if (claims.create) {
+        await claims.create({ data: claimData });
+      }
+    } catch (err: any) {
+      if (err?.code !== "P2002") {
+        console.error(`[indexer] could not claim processed event ${eventKey}`, err);
+      }
+    }
   }
 
   // Trigger webhooks for external subscribers (issue #313).
@@ -761,8 +1002,7 @@ const EVENT_AMOUNT_FIELDS: Record<string, string[]> = {
   refunded: ["amount"],
   // The two shares are what the ruling actually distributed.
   resolved: ["client_share", "freelancer_share"],
-  // An approval records the split the arbitrator backed.
-  approved: ["client_share", "freelancer_share"],
+  dispute_resolved: ["client_share", "freelancer_share"],
 };
 
 /** A new `ChainEvent` row: how an indexed event is stored for a history view. */
@@ -829,34 +1069,63 @@ async function notifyParticipants(
   title: string,
   message: string,
   jobStore?: { findUnique(args: { where: { escrowId: bigint } }): Promise<unknown> },
-): Promise<void> {
+  options: { dedupeKey?: string; store?: IndexerStore } = {},
+): Promise<boolean> {
   try {
-    if (config.NODE_ENV === "test" || (jobStore && jobStore !== (prisma.job as unknown))) {
-      return;
+    if (config.NODE_ENV === "test") return false;
+    const notificationModel = (options.store?.notification ?? prisma.notification) as any;
+    if (!notificationModel?.create) return false;
+    // A custom fake job store without its own notification store would fall
+    // through to the real database; skip rather than sending phantom writes.
+    if (
+      jobStore &&
+      jobStore !== (prisma.job as unknown) &&
+      !options.store?.notification
+    ) {
+      return false;
     }
     const finder = jobStore ?? prisma.job;
     const rawJob = await finder.findUnique({
       where: { escrowId },
     });
-    if (!rawJob || typeof rawJob !== "object") return;
+    if (!rawJob || typeof rawJob !== "object") return false;
     const job = rawJob as { id: string; clientId?: string; freelancerId?: string | null };
     const recipients = [job.clientId, job.freelancerId].filter((id): id is string => Boolean(id));
-    if (recipients.length === 0) return;
+    if (recipients.length === 0) return false;
+
+    let created = 0;
     await Promise.all(
-      recipients.map((userId) =>
-        prisma.notification?.create({
-          data: {
-            userId,
-            jobId: job.id,
-            type,
-            title: maskAddresses(title),
-            message: maskAddresses(message),
-          },
-        }),
-      ),
+      recipients.map(async (userId) => {
+        const dedupeKey = options.dedupeKey ? `${options.dedupeKey}:${userId}` : undefined;
+        if (dedupeKey && typeof notificationModel.findUnique === "function") {
+          try {
+            const existing = await notificationModel.findUnique({ where: { dedupeKey } });
+            if (existing) return;
+          } catch {
+            // Fall through to create; unique constraint still protects when real DB.
+          }
+        }
+        try {
+          await notificationModel.create({
+            data: {
+              userId,
+              jobId: job.id,
+              type,
+              title: maskAddresses(title),
+              message: maskAddresses(message),
+              ...(dedupeKey ? { dedupeKey } : {}),
+            },
+          });
+          created++;
+        } catch (err: any) {
+          if (err?.code !== "P2002") throw err;
+        }
+      }),
     );
+    return created > 0;
   } catch {
     // Gracefully ignore notification failure if database is unavailable or mocked
+    return false;
   }
 }
 
@@ -939,8 +1208,14 @@ export interface MilestoneReleaseStores {
         status?: MilestoneStatus;
         releasedAt?: Date;
         releasedAmount?: string;
+        preResolutionReleasedAmount?: string;
+        releaseEventIds?: string[];
       };
     }): Promise<unknown>;
+  };
+  milestoneRelease?: {
+    upsert?(args: any): Promise<any>;
+    create?(args: any): Promise<any>;
   };
 }
 
@@ -956,6 +1231,8 @@ export interface MilestoneReleaseJob {
     /** Prisma `Decimal` at runtime; anything stringifiable works here. */
     amount: { toString(): string } | string | number;
     releasedAmount: { toString(): string } | string | number;
+    preResolutionReleasedAmount?: { toString(): string } | string | number | null;
+    releaseEventIds?: string[];
   }>;
 }
 
@@ -976,6 +1253,7 @@ export interface MilestoneReleaseJob {
 export async function handleMilestoneReleased(
   data: Record<string, unknown>,
   store: MilestoneReleaseStores = prisma as unknown as MilestoneReleaseStores,
+  event?: ContractEventLike,
 ): Promise<void> {
   const escrowId = asBigInt(data.escrow_id);
   const index = asNumber(data.index);
@@ -990,29 +1268,67 @@ export async function handleMilestoneReleased(
   const milestone = job.milestones.find((m) => m.index === index);
   if (!milestone) return;
 
+  // Replaying the same event id must not count a payment twice (#502/#504).
+  const alreadyApplied = Array.isArray(milestone.releaseEventIds) && event?.id
+    ? milestone.releaseEventIds.includes(event.id)
+    : false;
+  if (alreadyApplied) return;
+
   // Amounts arrive as i128 base units; the milestone columns are decimals in
   // the asset's human units. Convert both to base units (exact bigint math),
   // then store the human-unit string back.
   const decimals = ASSETS[job.asset.toUpperCase()]?.decimals ?? 7;
   const milestoneTotal = toBaseUnits(String(milestone.amount), decimals);
+  const eventAmount = asBigInt(data.amount) ?? 0n;
   const releasedSoFar =
-    toBaseUnits(String(milestone.releasedAmount ?? 0), decimals) + (asBigInt(data.amount) ?? 0n);
+    toBaseUnits(String(milestone.releasedAmount ?? 0), decimals) + eventAmount;
 
   // A zero-amount milestone cannot be "released" by arithmetic; leave it alone.
   const fullyReleased = milestoneTotal > 0n && releasedSoFar >= milestoneTotal;
+  const nextEventIds = event?.id
+    ? [...new Set([...(milestone.releaseEventIds ?? []), event.id])]
+    : milestone.releaseEventIds;
 
   await store.milestone.update({
     where: { id: milestone.id },
-    data: fullyReleased
-      ? {
-          status: "RELEASED",
-          releasedAt: new Date(),
-          // Clamp: the chain never over-releases, but a stray event must not
-          // push the stored total past the milestone.
-          releasedAmount: formatAmount(milestoneTotal, decimals),
-        }
-      : { releasedAmount: formatAmount(releasedSoFar, decimals) },
+    data: {
+      ...(fullyReleased
+        ? {
+            status: "RELEASED" as MilestoneStatus,
+            releasedAt: new Date(),
+            // Clamp: the chain never over-releases, but a stray event must not
+            // push the stored total past the milestone.
+            releasedAmount: formatAmount(milestoneTotal, decimals),
+          }
+        : { releasedAmount: formatAmount(releasedSoFar, decimals) }),
+      ...(nextEventIds ? { releaseEventIds: nextEventIds } : {}),
+    },
   });
+
+  // Preserve exact release provenance/history when the store supports it.
+  if (event?.id && store.milestoneRelease) {
+    const row = {
+      eventId: event.id,
+      milestoneId: milestone.id,
+      action: "milestone_released",
+      amountBaseUnits: eventAmount,
+      ledger: event.ledger,
+      txHash: event.txHash ?? null,
+    };
+    try {
+      if (store.milestoneRelease.upsert) {
+        await store.milestoneRelease.upsert({
+          where: { eventId: event.id },
+          create: row,
+          update: {},
+        });
+      } else if (store.milestoneRelease.create) {
+        await store.milestoneRelease.create({ data: row });
+      }
+    } catch (err: any) {
+      if (err?.code !== "P2002") throw err;
+    }
+  }
 
   if (!fullyReleased) return;
 
@@ -1119,48 +1435,159 @@ export async function handleDisputeOpened(
  * dispute and the milestones, because the contract changes them all in a single
  * transaction.
  */
-async function handleResolved(
+export async function handleResolved(
   escrowId: bigint | null,
   store: IndexerStore,
+  data: Record<string, unknown> = {},
+  event?: ContractEventLike,
 ): Promise<void> {
   if (escrowId === null) return;
-
-  const resolvedAt = new Date();
-  await store.job.updateMany({ where: { escrowId }, data: { status: "COMPLETED" } });
-  await store.dispute.updateMany({
-    where: { job: { escrowId } },
-    data: { status: "RESOLVED", resolvedAt },
-  });
 
   const job = await store.job.findUnique({
     where: { escrowId },
     include: { milestones: true },
   });
+
+  // Load the linked dispute where the store supports it, so replay detection,
+  // prior partial releases and notification dedupe have durable state (#502).
+  let existingDispute: any = null;
+  const disputeModel = store.dispute as any;
+  try {
+    if (typeof disputeModel.findFirst === "function") {
+      existingDispute = await disputeModel.findFirst({
+        where: { job: { escrowId } },
+        include: { approvals: true },
+      });
+    } else if (typeof disputeModel.findUnique === "function") {
+      existingDispute = await disputeModel.findUnique({
+        where: { job: { escrowId } },
+        include: { approvals: true },
+      });
+    }
+  } catch {
+    existingDispute = null;
+  }
+
+  const sameResolutionEvent =
+    Boolean(event?.id) &&
+    existingDispute?.resolutionEventId === event!.id &&
+    existingDispute?.status === "RESOLVED";
+  if (sameResolutionEvent) {
+    return;
+  }
+
+  const alreadyResolved =
+    existingDispute?.status === "RESOLVED" || existingDispute?.resolutionEventId != null;
+
+  let decimals = 7;
+  let milestones: Array<any> = [];
   if (job) {
-    const decimals = ASSETS[job.asset.toUpperCase()]?.decimals ?? 7;
-    for (const milestone of job.milestones) {
-      // The chain stores base units; the column is a decimal in the asset's
-      // human units. Reuse the same exact conversion as the release handler so
-      // both paths write `releasedAmount` in one format.
+    decimals = ASSETS[String(job.asset).toUpperCase()]?.decimals ?? 7;
+    milestones = Array.isArray((job as any).milestones) ? (job as any).milestones : [];
+  }
+
+  const clientBase = asBigInt(data.client_share);
+  const freelancerBase = asBigInt(data.freelancer_share);
+  const hasShares = clientBase !== null && freelancerBase !== null;
+
+  // Capture what the freelancer had already been paid before the resolution
+  // overwrites milestones with their full released amount (#502).
+  let priorReleasedBase = 0n;
+  const priorByMilestone = new Map<string, bigint>();
+  if (!alreadyResolved) {
+    for (const milestone of milestones) {
+      const priorValue =
+        milestone.preResolutionReleasedAmount !== null &&
+        milestone.preResolutionReleasedAmount !== undefined
+          ? String(milestone.preResolutionReleasedAmount)
+          : String(milestone.releasedAmount ?? "0");
+      const prior = toBaseUnits(priorValue, decimals);
+      priorByMilestone.set(milestone.id, prior);
+      priorReleasedBase += prior;
+    }
+  } else if (existingDispute?.priorReleasedBaseUnits !== null && existingDispute?.priorReleasedBaseUnits !== undefined) {
+    try {
+      priorReleasedBase = BigInt(existingDispute.priorReleasedBaseUnits);
+    } catch {
+      priorReleasedBase = 0n;
+    }
+  }
+
+  const resolvedAt = new Date();
+  await store.job.updateMany({ where: { escrowId }, data: { status: "COMPLETED" } });
+
+  const disputeData: Record<string, unknown> = {
+    status: "RESOLVED",
+    resolvedAt,
+  };
+  if (hasShares) {
+    disputeData.clientShare = formatAmount(clientBase!, decimals);
+    disputeData.freelancerShare = formatAmount(freelancerBase!, decimals);
+    disputeData.clientShareBaseUnits = clientBase;
+    disputeData.freelancerShareBaseUnits = freelancerBase;
+  }
+  if (!alreadyResolved) {
+    disputeData.priorReleasedBaseUnits = priorReleasedBase;
+  }
+  if (event && !existingDispute?.resolutionEventId) {
+    disputeData.resolutionLedger = event.ledger;
+    disputeData.resolutionTxHash = event.txHash ?? null;
+    disputeData.resolutionEventId = event.id ?? null;
+  }
+  await store.dispute.updateMany({
+    where: { job: { escrowId } },
+    data: disputeData as any,
+  });
+
+  if (job) {
+    for (const milestone of milestones) {
       const amount = toBaseUnits(String(milestone.amount), decimals);
+      const prior = priorByMilestone.get(milestone.id);
+      const preservedPrior =
+        milestone.preResolutionReleasedAmount !== undefined &&
+        milestone.preResolutionReleasedAmount !== null
+          ? String(milestone.preResolutionReleasedAmount)
+          : prior !== undefined
+            ? formatAmount(prior, decimals)
+            : undefined;
       await store.milestone.update({
         where: { id: milestone.id },
         data: {
           status: "RELEASED",
           releasedAt: resolvedAt,
           releasedAmount: formatAmount(amount, decimals),
-        },
+          ...(preservedPrior !== undefined
+            ? { preResolutionReleasedAmount: preservedPrior }
+            : {}),
+        } as any,
       });
     }
   }
 
-  await notifyParticipants(
-    escrowId,
-    "RESOLVED",
-    "Dispute Resolved",
-    "The dispute has been resolved.",
-    store.job,
-  );
+  const notifyAlreadyDone = existingDispute?.resolutionNotified === true;
+  if (!notifyAlreadyDone) {
+    const shareSummary = hasShares
+      ? ` Client share: ${formatAmount(clientBase!, decimals)}, freelancer share: ${formatAmount(freelancerBase!, decimals)}.`
+      : "";
+    const notified = await notifyParticipants(
+      escrowId,
+      "RESOLVED",
+      "Dispute Resolved",
+      `The dispute has been resolved.${shareSummary}`,
+      store.job as any,
+      { dedupeKey: `dispute-resolved:${escrowId}`, store },
+    );
+    if (notified && existingDispute?.id) {
+      try {
+        await store.dispute.updateMany({
+          where: { job: { escrowId } },
+          data: { resolutionNotified: true } as any,
+        });
+      } catch {
+        // Best-effort flag update; dedupeKey still prevents duplicate sends.
+      }
+    }
+  }
 }
 
 /**
@@ -1180,6 +1607,7 @@ export interface MilestoneSettlementStores {
         index: number;
         status: MilestoneStatus;
         amount: { toString(): string } | string | number;
+        releaseEventIds?: string[];
       }>;
     } | null>;
     update(args: {
@@ -1190,8 +1618,18 @@ export interface MilestoneSettlementStores {
   milestone: {
     update(args: {
       where: { id: string };
-      data: { status: MilestoneStatus; releasedAt: Date; releasedAmount: string };
+      data: {
+        status: MilestoneStatus;
+        releasedAt: Date;
+        releasedAmount: string;
+        releaseEventIds?: string[];
+        preResolutionReleasedAmount?: string;
+      };
     }): Promise<unknown>;
+  };
+  milestoneRelease?: {
+    upsert?(args: any): Promise<any>;
+    create?(args: any): Promise<any>;
   };
 }
 
@@ -1212,6 +1650,7 @@ export interface MilestoneSettlementStores {
 export async function handleMilestoneReclaimed(
   data: Record<string, unknown>,
   store: MilestoneSettlementStores = prisma as unknown as MilestoneSettlementStores,
+  event?: ContractEventLike,
 ): Promise<void> {
   const escrowId = asBigInt(data.escrow_id);
   const index = asNumber(data.index);
@@ -1226,6 +1665,15 @@ export async function handleMilestoneReclaimed(
   const milestone = job.milestones.find((m) => m.index === index);
   if (!milestone) return;
 
+  // Replaying the same event id must not re-settle or re-notify (#504).
+  if (event?.id && Array.isArray(milestone.releaseEventIds) && milestone.releaseEventIds.includes(event.id)) {
+    return;
+  }
+  const nextEventIds = event?.id
+    ? [...new Set([...(milestone.releaseEventIds ?? []), event.id])]
+    : milestone.releaseEventIds;
+  const priorReleased = String((milestone as any).releasedAmount ?? "0");
+
   await store.milestone.update({
     where: { id: milestone.id },
     data: {
@@ -1233,8 +1681,37 @@ export async function handleMilestoneReclaimed(
       releasedAt: new Date(),
       // The reclaim settled the milestone in full, so nothing further is owed.
       releasedAmount: milestone.amount.toString(),
-    },
+      ...(nextEventIds ? { releaseEventIds: nextEventIds } : {}),
+      // Preserve what the freelancer had already been paid before reclaim.
+      ...(priorReleased !== "0"
+        ? { preResolutionReleasedAmount: priorReleased }
+        : {}),
+    } as any,
   });
+
+  if (event?.id && store.milestoneRelease) {
+    const row = {
+      eventId: event.id,
+      milestoneId: milestone.id,
+      action: "milestone_reclaimed",
+      amountBaseUnits: asBigInt(data.amount) ?? 0n,
+      ledger: event.ledger,
+      txHash: event.txHash ?? null,
+    };
+    try {
+      if (store.milestoneRelease.upsert) {
+        await store.milestoneRelease.upsert({
+          where: { eventId: event.id },
+          create: row,
+          update: {},
+        });
+      } else if (store.milestoneRelease.create) {
+        await store.milestoneRelease.create({ data: row });
+      }
+    } catch (err: any) {
+      if (err?.code !== "P2002") throw err;
+    }
+  }
 
   const allSettled = job.milestones.every(
     (m) => m.id === milestone.id || m.status === "RELEASED",
@@ -1457,6 +1934,328 @@ export async function handleApproved(
     },
     update: common,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Dispute approvals + configuration events (#501)
+// ---------------------------------------------------------------------------
+
+function jsonSafe(value: unknown): unknown {
+  try {
+    return JSON.parse(
+      JSON.stringify(value, (_key, val) => (typeof val === "bigint" ? val.toString() : val)),
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function readDisputeConfig(store: IndexerStore): Promise<any | null> {
+  const model = store.disputeConfigState;
+  if (typeof model?.findUnique !== "function") return null;
+  try {
+    return await model.findUnique({ where: { id: "main" } });
+  } catch {
+    return null;
+  }
+}
+
+async function writeDisputeConfig(store: IndexerStore, data: Record<string, unknown>): Promise<void> {
+  const model = store.disputeConfigState;
+  if (!model) return;
+  try {
+    if (typeof model.upsert === "function") {
+      await model.upsert({
+        where: { id: "main" },
+        create: { id: "main", panelVersion: 0, ...data },
+        update: data,
+      });
+    } else if (typeof model.update === "function") {
+      await model.update({ where: { id: "main" }, data });
+    }
+  } catch (err) {
+    console.error("[indexer] could not persist dispute config state", err);
+  }
+}
+
+async function recordConfigEvent(
+  eventName: string,
+  data: Record<string, unknown>,
+  store: IndexerStore,
+  event?: ContractEventLike,
+): Promise<void> {
+  const model = store.configEvent;
+  if (!model) return;
+  const id = event?.id ?? `${event?.ledger ?? 0}-${eventName}`;
+  const row = {
+    id,
+    eventName,
+    contractId: (event as any)?.contractId ?? null,
+    ledger: event?.ledger ?? 0,
+    txHash: event?.txHash ?? null,
+    payload: jsonSafe(data) as any,
+  };
+  try {
+    if (typeof model.upsert === "function") {
+      await model.upsert({ where: { id }, create: row, update: {} });
+    } else if (typeof model.create === "function") {
+      await model.create({ data: row });
+    }
+  } catch (err: any) {
+    if (err?.code !== "P2002") {
+      console.error("[indexer] could not store contract config audit event", err);
+    }
+  }
+}
+
+/**
+ * `approved` — an arbitrator recorded an approval vote for the dispute's
+ * proposed split. The event carries `dispute_id` in topic[1] and the arbitrator
+ * in the data map; no escrow id. Idempotent per event id and per
+ * (dispute, panel version, arbitrator), matching the contract's Proposal key.
+ */
+export async function handleApproved(
+  data: Record<string, unknown>,
+  store: IndexerStore,
+  event?: ContractEventLike,
+): Promise<void> {
+  const disputeId = asBigInt(data.dispute_id);
+  const arbitrator = asAddress(data.arbitrator);
+  if (disputeId === null || arbitrator === null) return;
+
+  const disputeModel = store.dispute as any;
+  let dispute: any = null;
+  try {
+    if (typeof disputeModel.findFirst === "function") {
+      dispute = await disputeModel.findFirst({
+        where: { onChainId: disputeId },
+        include: { job: true, approvals: true },
+      });
+    } else if (typeof disputeModel.findUnique === "function") {
+      dispute = await disputeModel.findUnique({
+        where: { onChainId: disputeId },
+        include: { job: true, approvals: true },
+      });
+    }
+  } catch {
+    dispute = null;
+  }
+  if (!dispute) return;
+  if (dispute.status === "RESOLVED" || dispute.status === "REFUNDED") return;
+
+  if (event?.id && dispute.lastApprovalEventId === event.id) return;
+  const currentApproved: string[] = Array.isArray(dispute.approvedBy)
+    ? [...dispute.approvedBy]
+    : [];
+  // One vote per arbitrator per panel version. A replay from the same address
+  // in the same panel version is a duplicate, even without a recorded event id.
+  if (currentApproved.includes(arbitrator)) return;
+
+  const config = await readDisputeConfig(store);
+  const panelVersion =
+    typeof dispute.panelVersion === "number" ? dispute.panelVersion : Number(config?.panelVersion ?? 0);
+  const threshold =
+    dispute.approvalThreshold !== null && dispute.approvalThreshold !== undefined
+      ? Number(dispute.approvalThreshold)
+      : config?.threshold !== null && config?.threshold !== undefined
+        ? Number(config.threshold)
+        : null;
+
+  const nextCount = (typeof dispute.approvalCount === "number" && dispute.approvalCount >= 0
+    ? dispute.approvalCount
+    : currentApproved.length) + 1;
+  const nextApproved = [...currentApproved, arbitrator];
+  const wasRaised = dispute.status === "RAISED";
+  const nextStatus = wasRaised ? "UNDER_REVIEW" : dispute.status;
+  const underReviewAt = wasRaised ? new Date() : (dispute.underReviewAt ?? new Date());
+
+  const updateData: Record<string, unknown> = {
+    status: nextStatus,
+    approvalCount: nextCount,
+    approvedBy: nextApproved,
+    approvalThreshold: threshold,
+    panelVersion,
+    underReviewAt,
+    ...(event
+      ? {
+          lastApprovalEventId: event.id ?? dispute.lastApprovalEventId ?? null,
+          lastApprovalLedger: event.ledger,
+          lastApprovalTxHash: event.txHash ?? null,
+        }
+      : {}),
+  };
+
+  try {
+    if (typeof disputeModel.update === "function") {
+      await disputeModel.update({ where: { id: dispute.id }, data: updateData });
+    } else if (typeof disputeModel.updateMany === "function") {
+      await disputeModel.updateMany({ where: { id: dispute.id }, data: updateData });
+    }
+  } catch (err) {
+    console.error("[indexer] could not update dispute approval progress", err);
+    throw err;
+  }
+
+  const approvalModel = store.disputeApproval;
+  if (approvalModel) {
+    const approvalRow = {
+      disputeId: dispute.id,
+      arbitratorAddress: arbitrator,
+      panelVersion,
+      eventId: event?.id ?? null,
+      ledger: event?.ledger ?? null,
+      txHash: event?.txHash ?? null,
+    };
+    try {
+      if (typeof approvalModel.upsert === "function") {
+        await approvalModel.upsert({
+          where: {
+            disputeId_panelVersion_arbitratorAddress: {
+              disputeId: dispute.id,
+              panelVersion,
+              arbitratorAddress: arbitrator,
+            },
+          },
+          create: approvalRow,
+          update: {},
+        });
+      } else if (typeof approvalModel.create === "function") {
+        await approvalModel.create({ data: approvalRow });
+      }
+    } catch (err: any) {
+      if (err?.code !== "P2002") {
+        console.error("[indexer] could not persist dispute approval vote", err);
+      }
+    }
+  }
+
+  const escrowId = dispute.job?.escrowId ?? dispute.escrowId ?? null;
+  if (escrowId !== null && escrowId !== undefined) {
+    await notifyParticipants(
+      BigInt(escrowId),
+      "DISPUTED",
+      "Dispute Approval Recorded",
+      `An arbitrator approved the dispute split (${nextCount}${threshold !== null ? `/${threshold}` : ""}).`,
+      store.job as any,
+      {
+        dedupeKey: event?.id
+          ? `dispute-approval:${dispute.id}:${event.id}`
+          : `dispute-approval:${dispute.id}:${panelVersion}:${arbitrator}`,
+        store,
+      },
+    );
+  }
+}
+
+/** `threshold_updated` — panel approval quorum changed. */
+export async function handleThresholdUpdated(
+  data: Record<string, unknown>,
+  store: IndexerStore,
+  event?: ContractEventLike,
+): Promise<void> {
+  const threshold = asNumber(data.new_threshold);
+  if (threshold === null || threshold < 0) return;
+  const existing = await readDisputeConfig(store);
+  await writeDisputeConfig(store, {
+    threshold,
+    panelVersion: existing?.panelVersion ?? 0,
+    ...(event
+      ? { lastEventLedger: event.ledger, lastEventId: event.id ?? null }
+      : {}),
+  });
+  try {
+    await store.dispute.updateMany({
+      where: {
+        status: { in: ["RAISED", "UNDER_REVIEW"] as DisputeStatus[] },
+      } as any,
+      data: { approvalThreshold: threshold } as any,
+    });
+  } catch {
+    // Open-dispute propagation is best-effort; new approvals read config state.
+  }
+  await recordConfigEvent("threshold_updated", data, store, event);
+}
+
+/** `arbitrator_added` — panel member added; votes in progress stay valid. */
+export async function handleArbitratorAdded(
+  data: Record<string, unknown>,
+  store: IndexerStore,
+  event?: ContractEventLike,
+): Promise<void> {
+  const arbitrator = asAddress(data.arbitrator);
+  const panelSize = asNumber(data.panel_size);
+  const existing = await readDisputeConfig(store);
+  const current: string[] = Array.isArray(existing?.arbitrators) ? existing.arbitrators : [];
+  const nextArbitrators = arbitrator
+    ? [...new Set([...current, arbitrator])]
+    : current;
+  await writeDisputeConfig(store, {
+    arbitrators: nextArbitrators,
+    ...(panelSize !== null ? { panelSize } : {}),
+    panelVersion: existing?.panelVersion ?? 0,
+    ...(event
+      ? { lastEventLedger: event.ledger, lastEventId: event.id ?? null }
+      : {}),
+  });
+  await recordConfigEvent("arbitrator_added", data, store, event);
+}
+
+/**
+ * `arbitrator_removed` — the contract bumps the panel version and invalidates
+ * votes; mirror that by resetting open disputes' approval progress.
+ */
+export async function handleArbitratorRemoved(
+  data: Record<string, unknown>,
+  store: IndexerStore,
+  event?: ContractEventLike,
+): Promise<void> {
+  const arbitrator = asAddress(data.arbitrator);
+  const panelSize = asNumber(data.panel_size);
+  const existing = await readDisputeConfig(store);
+  const current: string[] = Array.isArray(existing?.arbitrators) ? existing.arbitrators : [];
+  const nextArbitrators = arbitrator
+    ? current.filter((address) => address !== arbitrator)
+    : current;
+  const nextPanelVersion = Number(existing?.panelVersion ?? 0) + 1;
+  await writeDisputeConfig(store, {
+    arbitrators: nextArbitrators,
+    ...(panelSize !== null ? { panelSize } : {}),
+    panelVersion: nextPanelVersion,
+    ...(event
+      ? { lastEventLedger: event.ledger, lastEventId: event.id ?? null }
+      : {}),
+  });
+  try {
+    await store.dispute.updateMany({
+      where: {
+        status: { in: ["RAISED", "UNDER_REVIEW"] as DisputeStatus[] },
+      } as any,
+      data: {
+        approvalCount: 0,
+        approvedBy: [],
+        panelVersion: nextPanelVersion,
+        ...(existing?.threshold !== null && existing?.threshold !== undefined
+          ? { approvalThreshold: Number(existing.threshold) }
+          : {}),
+      } as any,
+    });
+  } catch {
+    // Best-effort as above.
+  }
+  // Historical DisputeApproval rows from older panel versions are kept as
+  // audit trail; they are ignored by approval progress because they are keyed
+  // by (dispute, panelVersion, arbitrator) and the dispute is on nextPanelVersion.
+  await recordConfigEvent("arbitrator_removed", data, store, event);
+}
+
+/** Escrow/dispute code and dispute-contract rotation events: audit only. */
+export async function handleContractConfigEvent(
+  eventName: string,
+  data: Record<string, unknown>,
+  store: IndexerStore,
+  event?: ContractEventLike,
+): Promise<void> {
+  await recordConfigEvent(eventName, data, store, event);
 }
 
 // ---------------------------------------------------------------------------

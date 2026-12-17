@@ -15,7 +15,7 @@
 import { SorobanRpc } from "@stellar/stellar-sdk";
 import { config } from "../config";
 import { prisma } from "../db";
-import { setIndexerMetrics } from "./metrics";
+import { setIndexerMetrics, indexerRetentionGapLedgers } from "./metrics";
 
 export interface IndexerAlertOptions {
   cursorLedger?: number;
@@ -199,4 +199,82 @@ export async function checkIndexerLagAlert(
     deadLetterAlertTriggered,
     alertsSent,
   };
+}
+
+export interface RetentionGapInfo {
+  cursorLedger: number;
+  earliestAvailableLedger: number;
+  latestLedger: number;
+  gapLedgers: number;
+}
+
+export interface RetentionGapAlertPayload {
+  event: "indexer_retention_gap";
+  type: "INDEXER_RETENTION_GAP";
+  severity: "critical";
+  message: string;
+  text: string;
+  details: RetentionGapInfo;
+  timestamp: string;
+}
+
+export interface RetentionGapAlertResult {
+  alerted: boolean;
+  webhookSent: boolean;
+  payload: RetentionGapAlertPayload;
+}
+
+/**
+ * Alert when the RPC retention window has moved past the indexer cursor, so
+ * missed ledgers can no longer be replayed from events (#504).
+ */
+export async function checkRetentionWindowAlert(
+  gap: RetentionGapInfo,
+  options: { webhookUrl?: string; fetchFn?: typeof fetch } = {},
+): Promise<RetentionGapAlertResult> {
+  const webhookUrl = options.webhookUrl ?? config.ALERT_WEBHOOK_URL;
+  const fetchFn = options.fetchFn ?? fetch;
+  const message =
+    `[ALERT] Indexer cursor at ledger ${gap.cursorLedger} is ${gap.gapLedgers} ledgers ` +
+    `behind the RPC retention window (earliest available: ${gap.earliestAvailableLedger}, tip: ${gap.latestLedger}). ` +
+    "Events in the gap can no longer be replayed from RPC; reconcile state from chain views.";
+
+  const payload: RetentionGapAlertPayload = {
+    event: "indexer_retention_gap",
+    type: "INDEXER_RETENTION_GAP",
+    severity: "critical",
+    message,
+    text: message,
+    details: gap,
+    timestamp: new Date().toISOString(),
+  };
+
+  console.error(`[alerts] ${message}`);
+  try {
+    indexerRetentionGapLedgers.set(gap.gapLedgers);
+  } catch {
+    // metric update must never block alerting
+  }
+
+  let webhookSent = false;
+  if (webhookUrl) {
+    try {
+      const res = await fetchFn(webhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        console.error(`[alerts] Retention alert webhook responded with status ${res.status}`);
+      } else {
+        webhookSent = true;
+      }
+    } catch (dispatchErr) {
+      console.error("[alerts] Failed to dispatch retention alert webhook:", dispatchErr);
+    }
+  } else {
+    console.warn("[alerts] Retention gap alert triggered but no ALERT_WEBHOOK_URL is configured.");
+  }
+
+  return { alerted: true, webhookSent, payload };
 }

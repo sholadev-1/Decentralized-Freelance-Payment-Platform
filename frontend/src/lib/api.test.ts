@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   authenticate,
   buildJobsQuery,
+  buildMessageStreamUrl,
   cancelJob,
   clearAuthToken,
   addDisputeEvidence,
   createDispute,
   createJob,
   fetchDisputeEvidence,
+  fetchStreamTicket,
   fetchMessages,
   fetchRatingsReceived,
   fetchReceipt,
@@ -17,6 +19,7 @@ import {
   fetchUnreadCounts,
   fetchUserJobs,
   linkDisputeId,
+  requestDisputeResolve,
   markMessagesRead,
   saveJob,
   sendMessage,
@@ -826,5 +829,100 @@ describe("dispute evidence (#78)", () => {
     await expect(
       addDisputeEvidence("dispute-1", { note: "late" }, "jwt-1"),
     ).rejects.toThrow("Evidence can only be added before arbitration");
+  });
+});
+
+describe("SSE stream tickets (#510)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("requests a one-time ticket with bearer auth and no JWT in the URL", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ ticket: "ticket-abc", expiresInSeconds: 60 }), {
+        status: 201,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await fetchStreamTicket("job-1", "jwt-secret");
+
+    expect(result).toEqual({ ticket: "ticket-abc", expiresInSeconds: 60 });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://localhost:3000/api/messages/job-1/stream-ticket");
+    expect(url).not.toContain("jwt-secret");
+    expect(init.method).toBe("POST");
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer jwt-secret");
+  });
+
+  it("builds the stream URL from the configured API origin with an encoded ticket", () => {
+    expect(buildMessageStreamUrl("job/1", "a+b/c", "https://api.example.com/")).toBe(
+      "https://api.example.com/api/messages/job%2F1/stream?ticket=a%2Bb%2Fc",
+    );
+  });
+});
+
+describe("dispute resolution request (#512)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("posts the split to the dispute resolve helper endpoint", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ xdr: "assembled-xdr" }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await requestDisputeResolve(
+      "dispute-1",
+      { clientShare: 2.5, freelancerShare: 7.5 },
+      "jwt-1",
+    );
+
+    expect(result).toEqual({ xdr: "assembled-xdr" });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://localhost:3000/api/disputes/dispute-1/resolve");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ clientShare: 2.5, freelancerShare: 7.5 });
+  });
+
+  it("surfaces the API error when resolution is rejected", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({ error: { message: "Only a configured arbitrator can resolve a dispute" } }),
+          { status: 403 },
+        ),
+      ),
+    );
+
+    await expect(
+      requestDisputeResolve("dispute-1", { clientShare: 1, freelancerShare: 1 }, "jwt-1"),
+    ).rejects.toThrow("Only a configured arbitrator can resolve a dispute");
+  });
+});
+
+describe("createJob idempotency (#509)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("sends the Idempotency-Key header when provided", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ id: "job-1" }), { status: 201 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await createJob(
+      { title: "Job", description: "Description", asset: "XLM", milestones: [{ amount: 1 }] },
+      "jwt-1",
+      "postjob-create-GCLIENT-42",
+    );
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect((init.headers as Record<string, string>)["Idempotency-Key"]).toBe(
+      "postjob-create-GCLIENT-42",
+    );
   });
 });

@@ -14,74 +14,74 @@ datasource db {
 // Users — identified by their Stellar public key (G...)
 // ---------------------------------------------------------------------------
 model User {
-  id           String   @id @default(cuid())
-  stellarAddress String @unique
-  displayName  String?
-  email        String?
+  id                 String    @id @default(cuid())
+  stellarAddress     String    @unique
+  displayName        String?
+  email              String?
   /// Timestamp when email was verified; null means unverified or no email set.
   /// Notification preferences can only be enabled if email is verified (issue #233).
-  emailVerifiedAt DateTime?
-  bio          String?
-  notifyOnDispute Boolean @default(false)
-  notifyOnRelease Boolean @default(false)
-  notifyOnRefund  Boolean @default(false)
-  notifyOnProposal Boolean @default(false)
-  notifyOnAssignment Boolean @default(false)
-  createdAt    DateTime @default(now())
+  emailVerifiedAt    DateTime?
+  bio                String?
+  notifyOnDispute    Boolean   @default(false)
+  notifyOnRelease    Boolean   @default(false)
+  notifyOnRefund     Boolean   @default(false)
+  notifyOnProposal   Boolean   @default(false)
+  notifyOnAssignment Boolean   @default(false)
+  createdAt          DateTime  @default(now())
 
-  jobsAsClient     Job[]      @relation("ClientJobs")
-  jobsAsFreelancer Job[]      @relation("FreelancerJobs")
-  proposals        Proposal[] @relation("FreelancerProposals")
-  uploadedDeliverables Deliverable[] @relation("UploadedDeliverables")
-  ratingsGiven     Rating[]   @relation("RatingsGiven")
-  ratingsReceived  Rating[]   @relation("RatingsReceived")
-  disputeEvidence  DisputeEvidence[] @relation("DisputeEvidenceAuthor")
-  savedJobs        SavedJob[]
-  notifications    Notification[] @relation("UserNotifications")
-  messagesSent     Message[]  @relation("MessagesSent")
-  sessions         UserSession[] @relation("UserSessions")
+  jobsAsClient            Job[]                    @relation("ClientJobs")
+  jobsAsFreelancer        Job[]                    @relation("FreelancerJobs")
+  proposals               Proposal[]               @relation("FreelancerProposals")
+  uploadedDeliverables    Deliverable[]            @relation("UploadedDeliverables")
+  ratingsGiven            Rating[]                 @relation("RatingsGiven")
+  ratingsReceived         Rating[]                 @relation("RatingsReceived")
+  disputeEvidence         DisputeEvidence[]        @relation("DisputeEvidenceAuthor")
+  savedJobs               SavedJob[]
+  notifications           Notification[]           @relation("UserNotifications")
+  messagesSent            Message[]                @relation("MessagesSent")
+  sessions                UserSession[]            @relation("UserSessions")
   emailVerificationTokens EmailVerificationToken[] @relation("EmailVerificationTokens")
-  webhookSubscriptions WebhookSubscription[]
+  webhookSubscriptions    WebhookSubscription[]
 }
 
 // ---------------------------------------------------------------------------
 // Jobs — mirrors on-chain escrow, enriched with off-chain metadata
 // ---------------------------------------------------------------------------
 model Job {
-  id              String    @id @default(cuid())
+  id                 String    @id @default(cuid())
   /// On-chain escrow ID returned by escrow.create()
-  escrowId        BigInt?   @unique
-  title           String
-  description     String
-  status          JobStatus @default(CREATED)
+  escrowId           BigInt?   @unique
+  title              String
+  description        String
+  status             JobStatus @default(CREATED)
   /// Asset symbol the job pays in (see lib/assets.ts)
-  asset           String    @default("USDC")
+  asset              String    @default("USDC")
   /// Curated skill tags (slugs from lib/tags.ts, issue #70)
-  tags            String[]  @default([])
+  tags               String[]  @default([])
   /// Verified ecosystem / SCF grant metadata (issue #314)
-  isVerified      Boolean   @default(false)
+  isVerified         Boolean   @default(false)
   verificationSource String?
 
-  clientId        String
-  client          User      @relation("ClientJobs", fields: [clientId], references: [id])
+  clientId String
+  client   User   @relation("ClientJobs", fields: [clientId], references: [id])
 
-  freelancerId    String?
-  freelancer      User?     @relation("FreelancerJobs", fields: [freelancerId], references: [id])
+  freelancerId String?
+  freelancer   User?   @relation("FreelancerJobs", fields: [freelancerId], references: [id])
 
   /// Sum of the milestones, in whole units of `asset` — not USDC (issue #41).
   /// The asset's decimals live in lib/assets.ts; a job paying XLM stores XLM
   /// here, and a job paying a SAC stores that SAC's units.
-  totalAmount     Decimal   @db.Decimal(36, 18)
-  milestones      Milestone[]
-  disputes        Dispute[]
-  ratings         Rating[]
-  savedBy         SavedJob[]
-  messages        Message[]
-  proposals       Proposal[]
+  totalAmount Decimal     @db.Decimal(36, 18)
+  milestones  Milestone[]
+  disputes    Dispute[]
+  ratings     Rating[]
+  savedBy     SavedJob[]
+  messages    Message[]
+  proposals   Proposal[]
 
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
-  expiresAt       DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  expiresAt DateTime?
 
   // GET /api/jobs: `WHERE status = ? ORDER BY createdAt DESC LIMIT/OFFSET`.
   // A composite index serves filter + ordering in one range scan (issue #92).
@@ -111,20 +111,20 @@ enum JobStatus {
 // Milestones
 // ---------------------------------------------------------------------------
 model Milestone {
-  id          String          @id @default(cuid())
-  jobId       String
-  job         Job             @relation(fields: [jobId], references: [id])
-  index       Int
+  id                          String          @id @default(cuid())
+  jobId                       String
+  job                         Job             @relation(fields: [jobId], references: [id])
+  index                       Int
   /// This milestone's amount, in whole units of the job's `asset` — not USDC
   /// (issue #41). Matches the `amount` field in the API request body.
-  amount      Decimal         @db.Decimal(36, 18)
-  description String?
+  amount                      Decimal         @db.Decimal(36, 18)
+  description                 String?
   /// True when the indexed chain event lacks per-milestone data and the
   /// off-chain breakdown no longer matches the on-chain count and total.
-  isStale     Boolean         @default(false)
-  status      MilestoneStatus @default(PENDING)
-  deadline    DateTime?
-  releasedAt  DateTime?
+  isStale                     Boolean         @default(false)
+  status                      MilestoneStatus @default(PENDING)
+  deadline                    DateTime?
+  releasedAt                  DateTime?
   /// Amount released so far, in the same human units as `amount`.
   ///
   /// `escrow.release_partial` pays a milestone down over several events, each
@@ -132,14 +132,39 @@ model Milestone {
   /// indexer needs a running total to tell the two apart and to know when the
   /// milestone is actually done (issue #25). A `RELEASED` status alone cannot
   /// carry that: it is binary.
-  releasedAmount Decimal      @default(0) @db.Decimal(36, 18)
+  releasedAmount              Decimal         @default(0) @db.Decimal(36, 18)
+  /// Amount the freelancer had already received before an arbitrated
+  /// resolution settled the milestone (issue #502). Preserved separately so
+  /// resolution does not erase the partial-release history.
+  preResolutionReleasedAmount Decimal?        @db.Decimal(36, 18)
+  /// Event ids already applied to this milestone, making release replay
+  /// idempotent even when the caller does not provide event metadata (#502).
+  releaseEventIds             String[]        @default([])
 
   deliverables Deliverable[]
+  releases     MilestoneRelease[]
 
   // Every `include: { milestones: true }` (job list/detail, escrow routes,
   // indexer milestone-release handling) joins on jobId.
   @@unique([jobId, index])
   @@index([jobId])
+}
+
+/// One `milestone_released` / `milestone_reclaimed` application, keyed by the
+/// stable on-chain event id so a cursor rewind or dead-letter replay cannot
+/// count the same payment twice (#502).
+model MilestoneRelease {
+  id              String    @id @default(cuid())
+  eventId         String    @unique
+  milestoneId     String
+  milestone       Milestone @relation(fields: [milestoneId], references: [id], onDelete: Cascade)
+  action          String
+  amountBaseUnits BigInt
+  ledger          Int?
+  txHash          String?
+  createdAt       DateTime  @default(now())
+
+  @@index([milestoneId, createdAt])
 }
 
 enum MilestoneStatus {
@@ -151,9 +176,9 @@ enum MilestoneStatus {
 // Disputes
 // ---------------------------------------------------------------------------
 model Dispute {
-  id               String        @id @default(cuid())
+  id                       String        @id @default(cuid())
   /// On-chain dispute ID from dispute contract
-  onChainId        BigInt?       @unique
+  onChainId                BigInt?       @unique
   /// One dispute per job, which is the invariant the contracts already enforce:
   /// `dispute.raise` stores `EscrowDispute(escrow_id)` and returns
   /// `AlreadyRaised` for a second raise, and a job has exactly one escrow.
@@ -165,19 +190,40 @@ model Dispute {
   /// Keying that second write on the job instead of on the id is what keeps a
   /// disputed job from ending up with two rows — the bug fixed in #86. It is
   /// also the unique key the indexer upserts on.
-  jobId            String        @unique
-  job              Job           @relation(fields: [jobId], references: [id])
-  raisedByAddress  String
-  reason           String
+  jobId                    String        @unique
+  job                      Job           @relation(fields: [jobId], references: [id])
+  raisedByAddress          String
+  reason                   String
   /// PENDING until `POST /:id/sync` or the indexer's `raised` handler attaches
   /// the on-chain id. A PENDING row is an intent, not a dispute: the API hides
   /// it from every user-facing read so a transaction that was built but never
   /// submitted leaves no dispute behind (#32).
-  status           DisputeStatus @default(PENDING)
-  clientShare      Decimal?      @db.Decimal(36, 18)
-  freelancerShare  Decimal?      @db.Decimal(36, 18)
-  resolvedAt       DateTime?
-  createdAt        DateTime      @default(now())
+  status                   DisputeStatus @default(PENDING)
+  clientShare              Decimal?      @db.Decimal(36, 18)
+  freelancerShare          Decimal?      @db.Decimal(36, 18)
+  /// Exact base-unit shares from the resolution event (#502), kept alongside
+  /// the human-unit Decimal columns to avoid rounding or percentage misuse.
+  clientShareBaseUnits     BigInt?
+  freelancerShareBaseUnits BigInt?
+  /// Sum of partial milestone releases already paid to the freelancer before
+  /// the resolution; preserved on the dispute for accounting/receipts (#502).
+  priorReleasedBaseUnits   BigInt?
+  /// On-chain provenance of the resolution event (#502).
+  resolutionLedger         Int?
+  resolutionTxHash         String?
+  resolutionEventId        String?
+  resolutionNotified       Boolean       @default(false)
+  /// Approval progress mirrored from `approved` and dispute config events (#501).
+  approvalCount            Int           @default(0)
+  approvalThreshold        Int?
+  panelVersion             Int           @default(0)
+  approvedBy               String[]      @default([])
+  underReviewAt            DateTime?
+  lastApprovalEventId      String?
+  lastApprovalLedger       Int?
+  lastApprovalTxHash       String?
+  resolvedAt               DateTime?
+  createdAt                DateTime      @default(now())
 
   /// Notes and attachments each party submitted before arbitration (#78).
   evidence         DisputeEvidence[]
@@ -218,6 +264,23 @@ enum DisputeStatus {
 // http(s) URL or an inline `data:` URL produced by the browser's FileReader,
 // with a size cap enforced by the request schema.
 // ---------------------------------------------------------------------------
+/// One indexed arbitrator approval vote, unique per (dispute, panel version,
+/// arbitrator) exactly like the contract's Proposal key (#501).
+model DisputeApproval {
+  id                String   @id @default(cuid())
+  disputeId         String
+  dispute           Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  eventId           String?  @unique
+  arbitratorAddress String
+  panelVersion      Int      @default(0)
+  ledger            Int?
+  txHash            String?
+  createdAt         DateTime @default(now())
+
+  @@unique([disputeId, panelVersion, arbitratorAddress])
+  @@index([disputeId])
+}
+
 model DisputeEvidence {
   id        String   @id @default(cuid())
   disputeId String
@@ -270,25 +333,24 @@ model DisputeApproval {
 // Ratings — mirrors on-chain reputation contract
 // ---------------------------------------------------------------------------
 model Rating {
-  id         String   @id @default(cuid())
-  jobId      String
-  job        Job      @relation(fields: [jobId], references: [id])
-  raterId    String
-  rater      User     @relation("RatingsGiven", fields: [raterId], references: [id])
-  rateeId    String
-  ratee      User     @relation("RatingsReceived", fields: [rateeId], references: [id])
-  score      Int      // 1–5
-  comment    String?
-  createdAt  DateTime @default(now())
+  id        String   @id @default(cuid())
+  jobId     String
+  job       Job      @relation(fields: [jobId], references: [id])
+  raterId   String
+  rater     User     @relation("RatingsGiven", fields: [raterId], references: [id])
+  rateeId   String
+  ratee     User     @relation("RatingsReceived", fields: [rateeId], references: [id])
+  score     Int // 1–5
+  comment   String?
+  createdAt DateTime @default(now())
 
+  @@unique([raterId, jobId])
   // GET /api/jobs/:id `include: { ratings: true }` joins on jobId.
   @@index([jobId])
   // GET /api/reputation/:address aggregates `WHERE rateeId = ?` (via stellarAddress).
   @@index([rateeId])
   // Ratings submitted by a rater (issue #92; also the prefix of the unique below).
   @@index([raterId])
-
-  @@unique([raterId, jobId])
 }
 
 // ---------------------------------------------------------------------------
@@ -343,9 +405,107 @@ model Message {
 // IndexerCursor — tracks last processed Horizon ledger per event type
 // ---------------------------------------------------------------------------
 model IndexerCursor {
+  id             String   @id
+  lastLedger     Int      @default(0)
+  /// Highest ledger whose events were all processed successfully. `lastLedger`
+  /// may include safely-contiguous progress, but never passes a failed event
+  /// without durable replay ownership (#504).
+  lastSafeLedger Int      @default(0)
+  failedEventId  String?
+  failedLedger   Int?
+  lastError      String?
+  updatedAt      DateTime @updatedAt
+}
+
+/// Durable claim that an event was applied, keyed by the stable event id, so
+/// replay across restarts is idempotent (#504).
+model IndexerProcessedEvent {
   id          String   @id
-  lastLedger  Int      @default(0)
-  updatedAt   DateTime @updatedAt
+  ledger      Int
+  eventName   String?
+  processedAt DateTime @default(now())
+  ownerId     String?
+
+  @@index([ledger])
+}
+
+/// Per-contract, per-network leader lease for the indexer (#504).
+model IndexerLease {
+  id          String   @id
+  network     String
+  contractId  String
+  ownerId     String
+  acquiredAt  DateTime @default(now())
+  heartbeatAt DateTime @default(now())
+  expiresAt   DateTime
+
+  @@index([expiresAt])
+}
+
+/// Mirrored dispute-contract configuration from config events (#501).
+model DisputeConfigState {
+  id              String   @id @default("main")
+  threshold       Int?
+  panelSize       Int?
+  panelVersion    Int      @default(0)
+  arbitrators     String[] @default([])
+  lastEventLedger Int?
+  lastEventId     String?
+  updatedAt       DateTime @updatedAt
+}
+
+/// Audit log of dispute/escrow contract configuration events (#501).
+model ContractConfigEvent {
+  id         String   @id
+  eventName  String
+  contractId String?
+  ledger     Int
+  txHash     String?
+  payload    Json?
+  createdAt  DateTime @default(now())
+
+  @@index([eventName, ledger])
+}
+
+/// One reconciliation run against authoritative on-chain escrow/dispute state (#503).
+model ReconciliationRun {
+  id            String    @id @default(cuid())
+  startedAt     DateTime  @default(now())
+  finishedAt    DateTime?
+  status        String    @default("RUNNING")
+  trigger       String    @default("scheduled")
+  checkedJobs   Int       @default(0)
+  mismatchCount Int       @default(0)
+  repairedCount Int       @default(0)
+  failedCount   Int       @default(0)
+  error         String?
+  summary       Json?
+  createdAt     DateTime  @default(now())
+
+  @@index([startedAt])
+}
+
+/// Per-field drift record produced by reconciliation, with chain provenance (#503).
+model ReconciliationAudit {
+  id            String   @id @default(cuid())
+  runId         String?
+  jobId         String?
+  escrowId      BigInt?
+  disputeId     String?
+  entity        String
+  field         String
+  localValue    String?
+  chainValue    String?
+  repaired      Boolean  @default(false)
+  sourceLedger  Int?
+  sourceTxHash  String?
+  sourceEventId String?
+  reason        String?
+  createdAt     DateTime @default(now())
+
+  @@index([jobId])
+  @@index([runId])
+  @@index([escrowId])
 }
 
 // ---------------------------------------------------------------------------
@@ -357,17 +517,20 @@ model IndexerCursor {
 // ---------------------------------------------------------------------------
 model IndexerDeadLetter {
   /// Event id from Soroban RPC (stable across re-fetches of the same event)
-  id          String   @id
-  ledger      Int
-  eventName   String?
-  contractId  String?
-  error       String
+  id           String    @id
+  ledger       Int
+  eventName    String?
+  contractId   String?
+  error        String
   /// Encoded Soroban event required to retry the failed dispatch.
   eventPayload Json?
   /// Incremented when the same event is recorded again (e.g. after a cursor rewind)
-  attempts    Int      @default(1)
-  firstSeenAt DateTime @default(now())
-  lastSeenAt  DateTime @updatedAt
+  attempts     Int       @default(1)
+  /// Durable replay ownership claim for the dead letter (#504).
+  claimedBy    String?
+  claimedAt    DateTime?
+  firstSeenAt  DateTime  @default(now())
+  lastSeenAt   DateTime  @updatedAt
 }
 
 // ---------------------------------------------------------------------------
@@ -427,7 +590,7 @@ model EmailVerificationToken {
   id        String   @id @default(cuid())
   userId    String
   user      User     @relation("EmailVerificationTokens", fields: [userId], references: [id], onDelete: Cascade)
-  email     String   /// The email address being verified
+  email     String /// The email address being verified
   token     String   @unique /// Random hex token to prevent guessing
   expiresAt DateTime /// 24-hour expiry from issuance
 
@@ -464,6 +627,8 @@ model Notification {
   title     String
   message   String
   read      Boolean          @default(false)
+  /// Optional stable dedupe key so replayed events cannot duplicate a notification (#502/#504).
+  dedupeKey String?          @unique
   createdAt DateTime         @default(now())
 
   @@index([userId, read])

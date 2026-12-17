@@ -201,6 +201,11 @@ Build is `backend/Dockerfile`; it executes `node dist/server.js`. Attach a Postg
 | `CORS_ORIGIN` | the Vercel origin, e.g. `https://your-app.vercel.app`. Required in production: an empty value or `*` stops the backend at startup (empty allows every origin only in development) |
 | `INDEXER_POLL_INTERVAL_MS` | `5000` is fine; raise it to reduce RPC traffic |
 | `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_MS` | Per-IP budget for each wallet-auth route, counted separately (default `10` per `60000` ms). Raise it only if a shared NAT makes legitimate logins collide |
+| `REDIS_URL` | Enables shared rate limits, one-time SSE stream tickets, and cross-replica message pub/sub. Recommended for any multi-replica deployment; without it fan-out and tickets are process-local |
+| `SSE_TICKET_TTL_SECONDS` | Lifetime of a single-use stream ticket (default `60`). Tickets are bound to one job + wallet and consumed on first connection |
+| `SSE_HEARTBEAT_INTERVAL_MS` | Keepalive comment interval on open SSE streams (default `15000`). Keeps proxies from timing out idle chats |
+| `SSE_AUTH_REVALIDATION_INTERVAL_MS` | How often open streams re-check the session/JWT against revocation (default `30000`). Invalid sessions receive an `auth-error` event and are closed |
+| `SSE_MAX_CONNECTIONS` / `SSE_MAX_CONNECTIONS_PER_USER` | Per-process stream caps (default `1000` total, `5` per wallet). Excess connections get HTTP 429 |
 
 Any managed Postgres works. [Tiger Cloud](https://www.tigerdata.com/cloud) has a
 free tier (two services, 750 MB each) and speaks plain PostgreSQL, so Prisma
@@ -373,7 +378,17 @@ The containerised frontend image uses nginx as a reverse proxy for `/api/` traff
 - When built via `docker-compose.yml`, `VITE_API_URL` defaults to an empty string (`""`), configuring the application in `frontend/src/lib/api.ts` to make relative requests (`/api/...`).
 - In the browser, API calls made to `/api/*` on port 5173 hit nginx on container port 8080, which reverse-proxies them directly to `http://backend:3000`.
 - In local development (`npm run dev`), Vite's dev server proxy similarly forwards `/api` to `http://localhost:3000`.
-- For external or custom deployments where the frontend and backend are hosted on separate domains, `VITE_API_URL` can be set to an absolute backend URL at build time.
+- For external or custom deployments where the frontend and backend are hosted on separate domains, `VITE_API_URL` can be set to an absolute backend URL at build time. The message stream URL is built from this origin rather than a hard-coded relative path.
+
+### Real-time messages (SSE) behind a proxy (issue #510)
+
+The chat stream is `GET /api/messages/:jobId/stream`. Browsers obtain a short-lived one-time ticket from `POST /api/messages/:jobId/stream-ticket` (Bearer auth) and connect with `?ticket=...`; long-lived JWTs are never placed in URLs, and request logs redact `token`/`ticket` query parameters.
+
+- `frontend/nginx.conf` has a dedicated regex location for `/api/messages/<id>/stream` that disables `proxy_buffering`/`proxy_cache`, uses HTTP/1.1 with an empty `Connection` header, and raises read/send timeouts to one hour. It intentionally sets no `add_header`, so the server-level CSP and security headers stay inherited.
+- Any external reverse proxy (ALB, Cloudflare, ingress-nginx) in front of the backend should also disable response buffering, allow long-lived responses, and forward query strings unchanged.
+- The backend emits `: heartbeat` comments every `SSE_HEARTBEAT_INTERVAL_MS` and revalidates the session every `SSE_AUTH_REVALIDATION_INTERVAL_MS`. On revocation it writes an `event: auth-error` frame and closes the stream.
+- Multi-replica deployments should set `REDIS_URL`: new messages are published on `dfp:messages:events` and consumed by every replica (with instance-origin dedupe), and stream tickets are stored/consumed atomically in Redis so a ticket issued by one replica works on another.
+- The frontend reconnects with exponential backoff (1s → 30s) and a fresh ticket on each attempt. The 5-second polling loop remains active as a fallback if EventSource is unavailable or connections keep failing.
 
 ---
 

@@ -662,8 +662,10 @@ describe("processContractEvents", () => {
     );
 
     expect(onError).toHaveBeenCalledTimes(1);
-    expect(next).toBe(10);
-    expect(cursorValue).toBe(10);
+    // #504: a failed event holds the cursor before its ledger so a rewind
+    // re-fetches the event even when persisting the dead letter failed.
+    expect(next).toBe(9);
+    expect(cursorValue).toBe(9);
   });
 
   it("keeps going when one event fails", async () => {
@@ -692,7 +694,9 @@ describe("processContractEvents", () => {
 
     expect(dispatch).toHaveBeenCalledTimes(2);
     expect(onError).toHaveBeenCalledTimes(1);
-    expect(next).toBe(11);
+    // #504: the later event was still applied, but the cursor stays before the
+    // failed ledger (10) so the failed event is retried rather than skipped.
+    expect(next).toBe(9);
   });
 });
 

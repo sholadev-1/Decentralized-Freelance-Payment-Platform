@@ -56,6 +56,51 @@ export const dbConnectionStatus = new client.Gauge({
   registers: [register],
 });
 
+// Reconciliation and retention observability (issues #503, #504)
+export const reconciliationLastRunTimestampSeconds = new client.Gauge({
+  name: "freelance_reconciliation_last_run_timestamp_seconds",
+  help: "Unix timestamp of the last completed reconciliation run",
+  registers: [register],
+});
+
+export const reconciliationMismatchCount = new client.Gauge({
+  name: "freelance_reconciliation_mismatch_count",
+  help: "Number of discrepancies detected by the last reconciliation run",
+  registers: [register],
+});
+
+export const reconciliationLastRunAgeSeconds = new client.Gauge({
+  name: "freelance_reconciliation_last_run_age_seconds",
+  help: "Age in seconds of the last completed reconciliation run",
+  registers: [register],
+});
+
+export const indexerRetentionGapLedgers = new client.Gauge({
+  name: "freelance_indexer_retention_gap_ledgers",
+  help: "Number of ledgers the indexer fell behind the RPC retention window",
+  registers: [register],
+});
+
+export function setReconciliationMetrics(data: {
+  lastRunAt?: Date | string | number | null;
+  mismatchCount?: number;
+  repairedCount?: number;
+  now?: Date;
+}): void {
+  if (data.lastRunAt !== undefined && data.lastRunAt !== null) {
+    const millis = new Date(data.lastRunAt).getTime();
+    if (!Number.isNaN(millis)) {
+      reconciliationLastRunTimestampSeconds.set(Math.floor(millis / 1000));
+      reconciliationLastRunAgeSeconds.set(
+        Math.max(0, ((data.now ?? new Date()).getTime() - millis) / 1000),
+      );
+    }
+  }
+  if (data.mismatchCount !== undefined) {
+    reconciliationMismatchCount.set(Math.max(0, data.mismatchCount));
+  }
+}
+
 /**
  * Update indexer metrics directly from the indexer loop or alert checks.
  */
@@ -114,7 +159,25 @@ export async function collectDynamicMetrics(): Promise<void> {
     // Ignore db read error
   }
 
-  // 3. Database connectivity
+  // 3. Reconciliation freshness/mismatch gauges (#503)
+  try {
+    if (typeof prisma?.reconciliationRun?.findFirst === "function") {
+      const run = await withTimeout(
+        prisma.reconciliationRun.findFirst({ orderBy: { startedAt: "desc" } }),
+        1000,
+      );
+      if (run) {
+        setReconciliationMetrics({
+          lastRunAt: run.finishedAt ?? run.startedAt,
+          mismatchCount: run.mismatchCount,
+        });
+      }
+    }
+  } catch {
+    // Ignore db read error
+  }
+
+  // 4. Database connectivity
   try {
     if (typeof prisma?.$queryRaw === "function") {
       await withTimeout(prisma.$queryRaw`SELECT 1`);

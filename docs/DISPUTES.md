@@ -110,6 +110,29 @@ negative share, paused) does not change the status.
 The backend indexer mirrors these events into `Job` and `Dispute` rows, and three
 properties of that mirror are deliberate:
 
+- **Approvals and configuration are auditable.** `approved` events are recorded
+  in `DisputeApproval` keyed by `(disputeId, panelVersion, arbitratorAddress)`,
+  matching the contract's proposal key, and `GET /api/disputes/:id` returns
+  `approvalProgress` for the current panel version. Admin configuration events
+  update `DisputeConfigState` and are appended to `ContractConfigEvent`; stale
+  historical approvals are retained as an audit trail rather than deleted when
+  the panel changes.
+- **Settlements preserve exact accounting.** `dispute_resolved` / `resolved`
+  shares are stored in base units, along with event provenance
+  (`resolutionLedger`, `resolutionTxHash`, `resolutionEventId`) and the amount
+  released before the ruling (`priorReleasedBaseUnits` and
+  `Milestone.preResolutionReleasedAmount`). Event application is idempotent via
+  durable processed-event claims and per-event release history, so replaying a
+  cursor range or dead letter cannot double-pay the mirror or duplicate
+  notifications. Receipts report exact released/outstanding totals.
+- **Drift is reconciled against the chain.** A periodic reconciliation job
+  (plus `POST /api/admin/indexer/reconcile`, `GET /api/admin/indexer/reconcile/status`,
+  and `npm run reconcile -- --dry-run`) compares escrow/dispute rows with
+  authoritative chain views, repairs safe drift with provenance audits, records
+  conservation violations without applying impossible state, and surfaces
+  freshness/mismatches through `/health` and Prometheus metrics. Run
+  `npm run reconcile -- --dry-run` to inspect drift before enabling repairs.
+
 - **Who runs the two transactions.** Steps 1 and 2 above are one user action:
   `useEscrow.openDispute` submits `escrow.open_dispute` and then
   `dispute.raise`. The backend builds both as well — `POST /api/disputes`

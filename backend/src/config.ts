@@ -53,6 +53,13 @@ const schema = z.object({
   // Dead letter background retry settings (issue #245)
   DEAD_LETTER_RETRY_INTERVAL_MS: z.coerce.number().int().positive().default(300_000),
   DEAD_LETTER_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
+  // Indexer leader lease settings (issue #504).
+  INDEXER_LEASE_TTL_MS: z.coerce.number().int().positive().default(30_000),
+  INDEXER_LEASE_HEARTBEAT_MS: z.coerce.number().int().positive().default(10_000),
+  // Reconciliation job settings (issue #503).
+  RECONCILIATION_INTERVAL_MS: z.coerce.number().int().min(0).default(5 * 60 * 1000),
+  RECONCILIATION_MAX_AGE_MS: z.coerce.number().int().positive().default(15 * 60 * 1000),
+  RECONCILIATION_MISMATCH_ALERT_THRESHOLD: z.coerce.number().int().nonnegative().default(1),
   // SMTP Email Provider settings (issue #247)
   SMTP_HOST: z.string().default(""),
   SMTP_PORT: z.coerce.number().int().positive().default(587),
@@ -88,6 +95,13 @@ const schema = z.object({
   // Redis connection timeout and retry settings
   REDIS_SOCKET_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
   REDIS_SOCKET_RECONNECT_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
+  // SSE stream hardening (issue #510): one-time ticket lifetime, heartbeat,
+  // periodic session revalidation, and per-process connection caps.
+  SSE_TICKET_TTL_SECONDS: z.coerce.number().int().positive().default(60),
+  SSE_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
+  SSE_AUTH_REVALIDATION_INTERVAL_MS: z.coerce.number().int().positive().default(30_000),
+  SSE_MAX_CONNECTIONS: z.coerce.number().int().positive().default(1000),
+  SSE_MAX_CONNECTIONS_PER_USER: z.coerce.number().int().positive().default(5),
   // Frontend URL for email verification links (issue #233)
   FRONTEND_URL: z.string().url().default("http://localhost:3001"),
   // Safely expose Swagger UI / OpenAPI docs in staging environments (issue #263)

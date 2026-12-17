@@ -201,3 +201,54 @@ adminIndexerRouter.get("/db-health", requireAuth, requireIndexerAdmin, async (_r
     next(err);
   }
 });
+
+// POST /api/admin/indexer/reconcile & POST /api/admin/indexer/reconcile/run (issue #503)
+const triggerReconciliation: RequestHandler = async (req, res, next) => {
+  try {
+    const { runReconciliation } = await import("../lib/reconciliation");
+    const dryRun = req.body?.dryRun === true || req.query.dryRun === "true";
+    const result = await runReconciliation({
+      dryRun,
+      trigger: "admin",
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+};
+adminIndexerRouter.post("/reconcile", requireAuth, requireIndexerAdmin, triggerReconciliation);
+adminIndexerRouter.post("/reconcile/run", requireAuth, requireIndexerAdmin, triggerReconciliation);
+adminIndexerRouter.post(
+  "/reconciliation/run",
+  requireAuth,
+  requireIndexerAdmin,
+  triggerReconciliation,
+);
+
+const reconciliationStatus: RequestHandler = async (_req, res, next) => {
+  try {
+    const { getReconciliationStatus } = await import("../lib/reconciliation");
+    const status = await getReconciliationStatus();
+    res.json(status);
+  } catch (err) {
+    next(err);
+  }
+};
+adminIndexerRouter.get(
+  "/reconcile/status",
+  requireAuth,
+  requireIndexerAdmin,
+  reconciliationStatus,
+);
+adminIndexerRouter.get(
+  "/reconciliation/status",
+  requireAuth,
+  requireIndexerAdmin,
+  reconciliationStatus,
+);
+adminIndexerRouter.get(
+  "/reconciliation",
+  requireAuth,
+  requireIndexerAdmin,
+  reconciliationStatus,
+);

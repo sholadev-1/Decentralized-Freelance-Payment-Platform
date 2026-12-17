@@ -330,40 +330,69 @@ describe("GET /api/messages/unread", () => {
   });
 });
 
-describe("GET /api/messages/:jobId/stream (issue #250)", () => {
-  it("rejects connection without token with 401", async () => {
+async function issueTicket(jobId: string, address: string) {
+  const res = await fetch(`${baseUrl}/api/messages/${jobId}/stream-ticket`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${await tokenFor(address)}` },
+  });
+  return { status: res.status, body: (await res.json()) as { ticket?: string; expiresInSeconds?: number } };
+}
+
+describe("GET /api/messages/:jobId/stream (issue #250, hardened by #510)", () => {
+  it("rejects connection without a ticket with 401", async () => {
     const res = await fetch(`${baseUrl}/api/messages/job_1/stream`);
     expect(res.status).toBe(401);
   });
 
-  it("rejects unauthorized third party with 403", async () => {
-    h.job.findUnique.mockResolvedValue(jobRow());
-    const token = await tokenFor(STRANGER);
+  it("rejects a JWT passed in the query string", async () => {
+    const token = await tokenFor(CLIENT);
     const res = await fetch(`${baseUrl}/api/messages/job_1/stream?token=${token}`);
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(401);
+    // The token must not be reflected back.
+    expect(await res.text()).not.toContain(token);
   });
 
-  it("404s an unknown job", async () => {
+  it("issues stream tickets only to job participants", async () => {
+    h.job.findUnique.mockResolvedValue(jobRow());
+    const stranger = await issueTicket("job_1", STRANGER);
+    expect(stranger.status).toBe(403);
+    expect(stranger.body.ticket).toBeUndefined();
+
+    const participant = await issueTicket("job_1", CLIENT);
+    expect(participant.status).toBe(201);
+    expect(typeof participant.body.ticket).toBe("string");
+    expect(participant.body.expiresInSeconds).toBeGreaterThan(0);
+  });
+
+  it("404s a ticket request for an unknown job", async () => {
     h.job.findUnique.mockResolvedValue(null);
-    const token = await tokenFor(CLIENT);
-    const res = await fetch(`${baseUrl}/api/messages/job_missing/stream?token=${token}`);
+    const res = await issueTicket("job_missing", CLIENT);
     expect(res.status).toBe(404);
   });
 
-  it("establishes SSE stream and receives published message in real-time", async () => {
+  it("rejects an invalid or expired ticket with 401", async () => {
+    h.job.findUnique.mockResolvedValue(jobRow());
+    const res = await fetch(`${baseUrl}/api/messages/job_1/stream?ticket=not-a-real-ticket`);
+    expect(res.status).toBe(401);
+  });
+
+  it("establishes SSE stream, exchanges the ticket once, and receives real-time messages", async () => {
     h.job.findUnique.mockResolvedValue(jobRow());
     h.message.create.mockImplementation((args: { data: Record<string, unknown> }) =>
       Promise.resolve(messageRow({ ...args.data, senderId: "user_freelancer" })),
     );
 
-    const token = await tokenFor(CLIENT);
+    const ticketRes = await issueTicket("job_1", CLIENT);
+    const ticket = ticketRes.body.ticket!;
     const controller = new AbortController();
-    const res = await fetch(`${baseUrl}/api/messages/job_1/stream?token=${token}`, {
-      signal: controller.signal,
-    });
+    const res = await fetch(
+      `${baseUrl}/api/messages/job_1/stream?ticket=${encodeURIComponent(ticket)}`,
+      { signal: controller.signal },
+    );
 
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect(res.headers.get("x-accel-buffering")).toBe("no");
 
     const reader = res.body?.getReader();
     expect(reader).toBeDefined();
@@ -371,6 +400,12 @@ describe("GET /api/messages/:jobId/stream (issue #250)", () => {
     const decoder = new TextDecoder();
     const firstChunk = await reader!.read();
     expect(decoder.decode(firstChunk.value)).toContain(": connected");
+
+    // A ticket is single-use: replaying it must fail even for the same job.
+    const replay = await fetch(
+      `${baseUrl}/api/messages/job_1/stream?ticket=${encodeURIComponent(ticket)}`,
+    );
+    expect(replay.status).toBe(401);
 
     // Post a message and verify it arrives via the SSE stream
     const postPromise = post("/job_1", FREELANCER, { body: "Real-time SSE test message" });
@@ -386,6 +421,126 @@ describe("GET /api/messages/:jobId/stream (issue #250)", () => {
       await reader!.cancel();
     } catch {
       // Ignore abort error
+    }
+  });
+
+  it("rejects a ticket issued for a different job", async () => {
+    h.job.findUnique.mockResolvedValue(jobRow({ id: "job_2" }));
+    const ticketRes = await issueTicket("job_2", CLIENT);
+    const res = await fetch(
+      `${baseUrl}/api/messages/job_1/stream?ticket=${encodeURIComponent(ticketRes.body.ticket!)}`,
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it("writes heartbeat comments while the stream is idle", async () => {
+    h.job.findUnique.mockResolvedValue(jobRow());
+    const { config } = await import("../config");
+    const originalHeartbeat = config.SSE_HEARTBEAT_INTERVAL_MS;
+    config.SSE_HEARTBEAT_INTERVAL_MS = 25;
+
+    const ticketRes = await issueTicket("job_1", CLIENT);
+    const controller = new AbortController();
+    try {
+      const res = await fetch(
+        `${baseUrl}/api/messages/job_1/stream?ticket=${encodeURIComponent(ticketRes.body.ticket!)}`,
+        { signal: controller.signal },
+      );
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      for (let i = 0; i < 5 && !text.includes(": heartbeat"); i++) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        text += decoder.decode(chunk.value, { stream: true });
+      }
+      expect(text).toContain(": heartbeat");
+      controller.abort();
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore abort error
+      }
+    } finally {
+      config.SSE_HEARTBEAT_INTERVAL_MS = originalHeartbeat;
+    }
+  });
+
+  it("revalidates the session and closes the stream after revocation", async () => {
+    h.job.findUnique.mockResolvedValue(jobRow());
+    const { config } = await import("../config");
+    const originalInterval = config.SSE_AUTH_REVALIDATION_INTERVAL_MS;
+    config.SSE_AUTH_REVALIDATION_INTERVAL_MS = 25;
+
+    const ticketRes = await issueTicket("job_1", CLIENT);
+    const controller = new AbortController();
+    try {
+      const res = await fetch(
+        `${baseUrl}/api/messages/job_1/stream?ticket=${encodeURIComponent(ticketRes.body.ticket!)}`,
+        { signal: controller.signal },
+      );
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      const first = await reader.read();
+      expect(decoder.decode(first.value)).toContain(": connected");
+
+      // Revoke the session by moving tokenVersion past the JWT's version.
+      h.user.findUnique.mockResolvedValue({
+        id: "auth_user",
+        sessions: [{ tokenVersion: 2 }],
+      });
+
+      let text = "";
+      for (let i = 0; i < 8 && !text.includes("auth-error"); i++) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        text += decoder.decode(chunk.value, { stream: true });
+      }
+      expect(text).toContain("auth-error");
+      controller.abort();
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore abort error
+      }
+    } finally {
+      config.SSE_AUTH_REVALIDATION_INTERVAL_MS = originalInterval;
+    }
+  });
+
+  it("enforces the per-user connection limit with 429", async () => {
+    h.job.findUnique.mockResolvedValue(jobRow());
+    const { config } = await import("../config");
+    const originalLimit = config.SSE_MAX_CONNECTIONS_PER_USER;
+    config.SSE_MAX_CONNECTIONS_PER_USER = 1;
+
+    const firstTicket = await issueTicket("job_1", CLIENT);
+    const controller = new AbortController();
+    try {
+      const first = await fetch(
+        `${baseUrl}/api/messages/job_1/stream?ticket=${encodeURIComponent(firstTicket.body.ticket!)}`,
+        { signal: controller.signal },
+      );
+      expect(first.status).toBe(200);
+      const reader = first.body!.getReader();
+      await reader.read();
+
+      const secondTicket = await issueTicket("job_1", CLIENT);
+      const second = await fetch(
+        `${baseUrl}/api/messages/job_1/stream?ticket=${encodeURIComponent(secondTicket.body.ticket!)}`,
+      );
+      expect(second.status).toBe(429);
+
+      controller.abort();
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore abort error
+      }
+    } finally {
+      config.SSE_MAX_CONNECTIONS_PER_USER = originalLimit;
     }
   });
 });

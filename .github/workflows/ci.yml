@@ -262,9 +262,9 @@ jobs:
 
       # Covers the whole workspace, including the dev-dependencies the contract
       # tests pull in. `--locked` builds cargo-audit against its own pinned
-      # dependency set. The workspace carries one documented ignore
-      # (contracts/.cargo/audit.toml, RUSTSEC-2026-0387) with its upgrade path;
-      # any other advisory fails this job.
+      # dependency set. The workspace carries documented ignores
+      # (contracts/.cargo/audit.toml, RUSTSEC-2026-0387 and RUSTSEC-2026-0620)
+      # with their upgrade paths; any other advisory fails this job.
       - name: cargo audit (contracts)
         working-directory: contracts
         run: |

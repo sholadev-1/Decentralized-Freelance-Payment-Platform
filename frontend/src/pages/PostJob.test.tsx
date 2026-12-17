@@ -6,6 +6,8 @@ import { MAX_JOB_TAGS, SKILL_TAGS } from "../lib/tags";
 const h = vi.hoisted(() => ({
   escrow: {
     createAndFund: vi.fn(),
+    fundEscrow: vi.fn(),
+    getEscrow: vi.fn(),
     isPending: vi.fn(() => false),
     error: null as string | null,
   },
@@ -19,6 +21,7 @@ const h = vi.hoisted(() => ({
     authenticate: vi.fn(),
     createJob: vi.fn(),
     linkEscrowId: vi.fn(),
+    fetchJobByEscrow: vi.fn(async () => null as unknown),
   },
 }));
 
@@ -44,6 +47,7 @@ vi.mock("../lib/api", () => ({
   authenticate: h.api.authenticate,
   createJob: h.api.createJob,
   linkEscrowId: h.api.linkEscrowId,
+  fetchJobByEscrow: h.api.fetchJobByEscrow,
 }));
 
 type Page = React.ComponentType;
@@ -66,6 +70,17 @@ beforeEach(() => {
   h.wallet.publicKey = "GCLIENT";
   h.escrow.isPending.mockReturnValue(false);
   h.escrow.error = null;
+  h.escrow.createAndFund.mockReset();
+  h.escrow.fundEscrow.mockReset();
+  h.escrow.getEscrow.mockReset();
+  h.api.authenticate.mockReset();
+  h.api.authenticate.mockResolvedValue("AUTH_TOKEN");
+  h.api.createJob.mockReset();
+  h.api.createJob.mockResolvedValue({ id: "job-1" });
+  h.api.linkEscrowId.mockReset();
+  h.api.linkEscrowId.mockResolvedValue(undefined);
+  h.api.fetchJobByEscrow.mockReset();
+  h.api.fetchJobByEscrow.mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -371,5 +386,191 @@ describe("PostJob milestone deadline validation (Issue #255)", () => {
       const createdJobMilestones = h.api.createJob.mock.calls[0][0].milestones;
       expect(createdJobMilestones[0].deadline).toContain(validDateStr);
     });
+  });
+});
+
+describe("PostJob escrow recovery state machine (#509)", () => {
+  const FREELANCER = "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B";
+
+  async function fillValidForm(): Promise<void> {
+    fireEvent.change(screen.getByLabelText(/Title/), { target: { value: "Test Job" } });
+    fireEvent.change(screen.getByLabelText(/Description/), {
+      target: { value: "A description of the job" },
+    });
+    fireEvent.change(screen.getByLabelText(/Freelancer Stellar address/), {
+      target: { value: FREELANCER },
+    });
+    fireEvent.change(screen.getByLabelText(/Amount #1/), { target: { value: "100" } });
+  }
+
+  function pendingRecord(overrides: Record<string, unknown> = {}) {
+    const now = Date.now();
+    return {
+      version: 1,
+      wallet: "GCLIENT",
+      createdAt: now,
+      expiresAt: now + 86_400_000,
+      stage: "funded",
+      escrowId: "12",
+      createTxHash: "CREATEHASH",
+      fundTxHash: "FUNDHASH",
+      assetSymbol: "XLM",
+      tags: ["web-development"],
+      dbJobId: null,
+      form: {
+        title: "Recovered Job",
+        description: "A description of the recovered job",
+        freelancer: FREELANCER,
+        expirySeconds: Math.floor(now / 1000) + 86_400,
+        milestones: [
+          {
+            description: "Milestone 1",
+            amount: "100",
+            deadline: new Date(now + 86_400_000).toISOString(),
+          },
+        ],
+      },
+      ...overrides,
+    };
+  }
+
+  it("persists escrow id and form immediately after create when fund fails", async () => {
+    h.escrow.createAndFund.mockImplementation(
+      async (
+        _freelancer: string,
+        _token: string,
+        _milestones: unknown,
+        _expiry: bigint,
+        options?: { onCreated?: (p: { id: bigint; createHash: string }) => void },
+      ) => {
+        options?.onCreated?.({ id: 12n, createHash: "CREATEHASH" });
+        // Fund submission failed, so the hook returns undefined.
+        return undefined;
+      },
+    );
+
+    await renderWithEnv({ VITE_XLM_CONTRACT_ID: "CXLM" });
+    await fillValidForm();
+    fireEvent.click(screen.getByRole("button", { name: /Create & Fund Escrow/ }));
+
+    await waitFor(() => {
+      const raw = localStorage.getItem("postjob_pending_escrow");
+      expect(raw).toBeTruthy();
+      const saved = JSON.parse(raw!) as Record<string, unknown> & { form: { title: string; milestones: Array<{ amount: string }> } };
+      expect(saved.stage).toBe("created");
+      expect(saved.escrowId).toBe("12");
+      expect(saved.createTxHash).toBe("CREATEHASH");
+      expect(saved.fundTxHash).toBeNull();
+      expect(saved.dbJobId).toBeNull();
+      expect(saved.form.title).toBe("Test Job");
+      expect(saved.form.milestones[0].amount).toBe("100");
+    });
+    expect(await screen.findByText(/Incomplete escrow funding detected/i)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Create & Fund Escrow" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("resumes a created escrow by verifying it on-chain, funding it, then linking the real job id", async () => {
+    localStorage.setItem(
+      "postjob_pending_escrow",
+      JSON.stringify(pendingRecord({ stage: "created", escrowId: "12", fundTxHash: null })),
+    );
+    h.escrow.getEscrow.mockResolvedValue({ status: "Created" });
+    h.escrow.fundEscrow.mockResolvedValue({ hash: "FUNDHASH2", result: undefined });
+    h.api.createJob.mockResolvedValue({ id: "job-12" });
+
+    await renderWithEnv({ VITE_XLM_CONTRACT_ID: "CXLM" });
+    expect(await screen.findByText(/Incomplete escrow funding detected/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Resume Funding & Linking" }));
+
+    await waitFor(() => expect(h.api.linkEscrowId).toHaveBeenCalledWith("job-12", 12, "AUTH_TOKEN"));
+    expect(h.escrow.getEscrow).toHaveBeenCalledWith(12n);
+    expect(h.escrow.fundEscrow).toHaveBeenCalledWith(12n);
+    expect(h.api.createJob).toHaveBeenCalledTimes(1);
+    const createArgs = h.api.createJob.mock.calls[0];
+    expect(createArgs[0].title).toBe("Recovered Job");
+    expect(createArgs[2]).toBe("postjob-create-GCLIENT-12");
+    expect(localStorage.getItem("postjob_pending_escrow")).toBeNull();
+    expect(await screen.findByText(/Escrow #12 created and funded/i)).toBeTruthy();
+  });
+
+  it("skips funding when the escrow already moved past Created", async () => {
+    localStorage.setItem(
+      "postjob_pending_escrow",
+      JSON.stringify(pendingRecord({ stage: "created", escrowId: "12", fundTxHash: null })),
+    );
+    h.escrow.getEscrow.mockResolvedValue({ status: "Active" });
+    h.api.createJob.mockResolvedValue({ id: "job-12" });
+
+    await renderWithEnv({ VITE_XLM_CONTRACT_ID: "CXLM" });
+    fireEvent.click(await screen.findByRole("button", { name: "Resume Funding & Linking" }));
+
+    await waitFor(() => expect(h.api.linkEscrowId).toHaveBeenCalledWith("job-12", 12, "AUTH_TOKEN"));
+    expect(h.escrow.fundEscrow).not.toHaveBeenCalled();
+  });
+
+  it("retries only the link using the stored dbJobId, never the escrow id", async () => {
+    localStorage.setItem(
+      "postjob_pending_escrow",
+      JSON.stringify(pendingRecord({ stage: "funded", dbJobId: "job-99" })),
+    );
+
+    await renderWithEnv({ VITE_XLM_CONTRACT_ID: "CXLM" });
+    fireEvent.click(await screen.findByRole("button", { name: "Resume Linking" }));
+
+    await waitFor(() => expect(h.api.linkEscrowId).toHaveBeenCalledWith("job-99", 12, "AUTH_TOKEN"));
+    expect(h.escrow.getEscrow).not.toHaveBeenCalled();
+    expect(h.escrow.fundEscrow).not.toHaveBeenCalled();
+    expect(h.api.createJob).not.toHaveBeenCalled();
+    expect(localStorage.getItem("postjob_pending_escrow")).toBeNull();
+  });
+
+  it("does not retry if the escrow is already linked to a job", async () => {
+    localStorage.setItem(
+      "postjob_pending_escrow",
+      JSON.stringify(pendingRecord({ stage: "funded", dbJobId: null })),
+    );
+    h.api.fetchJobByEscrow.mockResolvedValue({ id: "job-existing" });
+
+    await renderWithEnv({ VITE_XLM_CONTRACT_ID: "CXLM" });
+    fireEvent.click(await screen.findByRole("button", { name: "Resume Linking" }));
+
+    await waitFor(() => expect(h.api.fetchJobByEscrow).toHaveBeenCalledWith(12n));
+    expect(h.api.createJob).not.toHaveBeenCalled();
+    expect(h.api.linkEscrowId).not.toHaveBeenCalled();
+    expect(localStorage.getItem("postjob_pending_escrow")).toBeNull();
+  });
+
+  it("keeps the created dbJobId after a failed link so retry does not create a duplicate job", async () => {
+    h.escrow.createAndFund.mockResolvedValue({ id: 12n, hash: "FUNDHASH", createHash: "CREATEHASH" });
+    h.api.createJob.mockResolvedValue({ id: "job-created" });
+    h.api.linkEscrowId.mockRejectedValueOnce(new Error("link temporary failure"));
+
+    await renderWithEnv({ VITE_XLM_CONTRACT_ID: "CXLM" });
+    await fillValidForm();
+    fireEvent.click(screen.getByRole("button", { name: /Create & Fund Escrow/ }));
+
+    await screen.findByText(/job record was not saved/i);
+    const saved = JSON.parse(localStorage.getItem("postjob_pending_escrow")!) as Record<string, unknown> & { form: { title: string; milestones: Array<{ amount: string }> } };
+    expect(saved.stage).toBe("funded");
+    expect(saved.escrowId).toBe("12");
+    expect(saved.dbJobId).toBe("job-created");
+
+    h.api.linkEscrowId.mockResolvedValue(undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Resume Recovery" }));
+    await waitFor(() =>
+      expect(h.api.linkEscrowId).toHaveBeenLastCalledWith("job-created", 12, "AUTH_TOKEN"),
+    );
+    expect(h.api.createJob).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("postjob_pending_escrow")).toBeNull();
+  });
+
+  it("hides recovery controls from a different wallet", async () => {
+    localStorage.setItem("postjob_pending_escrow", JSON.stringify(pendingRecord({ wallet: "GOTHER" })));
+    h.wallet.publicKey = "GCLIENT";
+
+    await renderWithEnv({ VITE_XLM_CONTRACT_ID: "CXLM" });
+
+    expect(screen.queryByText(/Unlinked escrow detected/i)).toBeNull();
   });
 });

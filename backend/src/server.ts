@@ -7,6 +7,7 @@ import { startIndexer } from "./indexer";
 import { createShutdownHandler } from "./lib/shutdown";
 import { startCleanupJob } from "./lib/cleanup";
 import { startWebhookRetryWorker } from "./lib/webhooks";
+import { startReconciliationJob } from "./lib/reconciliation";
 import { verifyContractConfigurationSync } from "./lib/contractFreshness";
 
 async function main() {
@@ -50,10 +51,18 @@ async function main() {
     store: prisma,
   });
 
+  // Periodic on-chain vs database reconciliation (#503). Only runs when at
+  // least one contract is configured; dry-run/admin/CLI remain available.
+  const reconciliation =
+    config.ESCROW_CONTRACT_ID && config.RECONCILIATION_INTERVAL_MS > 0
+      ? startReconciliationJob({ trigger: "scheduled" })
+      : { stop: () => undefined };
+
   const shutdown = createShutdownHandler({
     stopIndexer: () => {
       cleanup.stop();
       webhookRetry.stop();
+      reconciliation.stop();
       return indexer.stop();
     },
     closeServer: () =>

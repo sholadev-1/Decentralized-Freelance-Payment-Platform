@@ -49,6 +49,31 @@ describe("requestLogger", () => {
     expect(entry.durationMs as number).toBeGreaterThanOrEqual(0);
   });
 
+  it("redacts token and ticket query parameters", () => {
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+
+    const req = {
+      method: "GET",
+      originalUrl: "/api/messages/job_1/stream?ticket=secret-ticket&token=jwt-secret&foo=bar",
+    } as Request;
+    const res = new EventEmitter() as unknown as Response & EventEmitter;
+    (res as unknown as { statusCode: number }).statusCode = 200;
+    const next = vi.fn();
+
+    requestLogger()(req, res as unknown as Response, next);
+    res.emit("finish");
+
+    const entry = JSON.parse(lines[0]) as Record<string, unknown>;
+    expect(entry.path).toBe(
+      "/api/messages/job_1/stream?ticket=[REDACTED]&token=[REDACTED]&foo=bar",
+    );
+    expect(String(entry.path)).not.toContain("secret-ticket");
+    expect(String(entry.path)).not.toContain("jwt-secret");
+  });
+
   it("is not installed on the app under NODE_ENV=test", async () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
 

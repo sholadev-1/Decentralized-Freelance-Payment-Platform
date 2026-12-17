@@ -18,6 +18,7 @@ const h = vi.hoisted(() => ({
     signMessage: vi.fn(async () => "sig"),
   },
   authenticate: vi.fn(async () => "jwt-1"),
+  fetchStreamTicket: vi.fn(async () => ({ ticket: "ticket-1", expiresInSeconds: 60 })),
   fetchMessages: vi.fn(),
   sendMessage: vi.fn(),
   markMessagesRead: vi.fn(async () => 0),
@@ -26,6 +27,9 @@ const h = vi.hoisted(() => ({
 vi.mock("../hooks/wallet-context", () => ({ useWallet: () => h.wallet }));
 vi.mock("../lib/api", () => ({
   authenticate: h.authenticate,
+  buildMessageStreamUrl: (jobId: string, ticket: string) =>
+    `http://localhost:3000/api/messages/${encodeURIComponent(jobId)}/stream?ticket=${encodeURIComponent(ticket)}`,
+  fetchStreamTicket: h.fetchStreamTicket,
   fetchMessages: h.fetchMessages,
   sendMessage: h.sendMessage,
   markMessagesRead: h.markMessagesRead,
@@ -51,6 +55,8 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
   h.wallet.publicKey = ME;
   h.authenticate.mockClear();
+  h.fetchStreamTicket.mockClear();
+  h.fetchStreamTicket.mockResolvedValue({ ticket: "ticket-1", expiresInSeconds: 60 });
   h.fetchMessages.mockReset();
   h.fetchMessages.mockResolvedValue([]);
   h.sendMessage.mockReset();
@@ -302,7 +308,14 @@ describe("Conversation", () => {
       url: string;
       onmessage: ((ev: MessageEvent) => void) | null = null;
       onerror: (() => void) | null = null;
+      onopen: (() => void) | null = null;
+      listeners = new Map<string, Array<() => void>>();
       close = vi.fn();
+      addEventListener = vi.fn((type: string, listener: () => void) => {
+        const list = this.listeners.get(type) ?? [];
+        list.push(listener);
+        this.listeners.set(type, list);
+      });
 
       constructor(url: string) {
         this.url = url;
@@ -319,15 +332,19 @@ describe("Conversation", () => {
       vi.unstubAllGlobals();
     });
 
-    it("connects to the SSE stream with authenticated token", async () => {
+    it("connects to the SSE stream with a one-time ticket, not the JWT", async () => {
       h.fetchMessages.mockResolvedValue([]);
 
       render(<Conversation jobId="job-1" />);
 
       await waitFor(() => {
         expect(MockEventSource.instances.length).toBe(1);
-        expect(MockEventSource.instances[0].url).toContain("/api/messages/job-1/stream?token=jwt-1");
+        expect(MockEventSource.instances[0].url).toBe(
+          "http://localhost:3000/api/messages/job-1/stream?ticket=ticket-1",
+        );
       });
+      expect(h.fetchStreamTicket).toHaveBeenCalledWith("job-1", "jwt-1");
+      expect(MockEventSource.instances[0].url).not.toContain("jwt-1");
     });
 
     it("receives incoming messages via SSE in real time and marks counterparty message as read", async () => {
@@ -375,6 +392,80 @@ describe("Conversation", () => {
       expect(sse.close).toHaveBeenCalled();
       // Conversation continues functioning normally
       expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("reconnects after an error with a fresh ticket and exponential backoff", async () => {
+      vi.useFakeTimers();
+      h.fetchMessages.mockResolvedValue([]);
+      h.fetchStreamTicket
+        .mockResolvedValueOnce({ ticket: "ticket-1", expiresInSeconds: 60 })
+        .mockResolvedValueOnce({ ticket: "ticket-2", expiresInSeconds: 60 })
+        .mockResolvedValueOnce({ ticket: "ticket-3", expiresInSeconds: 60 });
+
+      render(<Conversation jobId="job-1" />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(MockEventSource.instances).toHaveLength(1);
+      expect(MockEventSource.instances[0].url).toContain("ticket=ticket-1");
+
+      const first = MockEventSource.instances[0];
+      act(() => {
+        first.onerror?.();
+      });
+      expect(first.close).toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(999);
+      });
+      expect(MockEventSource.instances).toHaveLength(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(MockEventSource.instances).toHaveLength(2);
+      expect(MockEventSource.instances[1].url).toContain("ticket=ticket-2");
+      expect(h.fetchStreamTicket).toHaveBeenCalledTimes(2);
+
+      const second = MockEventSource.instances[1];
+      act(() => {
+        second.onerror?.();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1999);
+      });
+      expect(MockEventSource.instances).toHaveLength(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(MockEventSource.instances).toHaveLength(3);
+      expect(MockEventSource.instances[2].url).toContain("ticket=ticket-3");
+      vi.useRealTimers();
+    });
+
+    it("reconnects with a fresh ticket on an auth-error event and resets backoff after reopening", async () => {
+      vi.useFakeTimers();
+      h.fetchMessages.mockResolvedValue([]);
+      h.fetchStreamTicket
+        .mockResolvedValueOnce({ ticket: "ticket-1", expiresInSeconds: 60 })
+        .mockResolvedValueOnce({ ticket: "ticket-2", expiresInSeconds: 60 });
+
+      render(<Conversation jobId="job-1" />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const first = MockEventSource.instances[0];
+      act(() => {
+        first.onopen?.();
+        first.listeners.get("auth-error")?.[0]?.();
+      });
+      expect(first.close).toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(MockEventSource.instances).toHaveLength(2);
+      expect(MockEventSource.instances[1].url).toContain("ticket=ticket-2");
+      vi.useRealTimers();
     });
   });
 });

@@ -44,6 +44,14 @@ export const KNOWN_EVENTS = new Set([
   "approved",
   "dispute_resolved",
   "rated",
+  // Admin/config events (issue #501)
+  "threshold_updated",
+  "arbitrator_added",
+  "arbitrator_removed",
+  "code_updated",
+  "dispute_contract_updated",
+  "dispute_contract_proposed",
+  "dispute_contract_cancelled",
 ]);
 
 export interface ContractEventLike {

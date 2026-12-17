@@ -435,6 +435,7 @@ escrowRouter.get("/:escrowId/receipt", async (req, res, next) => {
       where: { escrowId },
       include: {
         milestones: { orderBy: { index: "asc" } },
+        disputes: { orderBy: { createdAt: "desc" } },
         client: { select: { stellarAddress: true, displayName: true } },
         freelancer: { select: { stellarAddress: true, displayName: true } },
       },

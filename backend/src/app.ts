@@ -26,6 +26,9 @@ import { milestonesRouter } from "./routes/milestones";
 import { webhooksRouter } from "./routes/webhooks";
 import { adminIndexerRouter } from "./routes/adminIndexer";
 import { messagesRouter } from "./routes/messages";
+import { configureMessageBus } from "./lib/messageBus";
+import { configureStreamTicketStore } from "./lib/streamTickets";
+import { redactSensitiveUrl } from "./lib/logRedaction";
 import { tracingMiddleware } from "./lib/tracing";
 import { metricsMiddleware } from "./lib/metrics";
 import { metricsRouter } from "./routes/metrics";
@@ -55,7 +58,7 @@ export function requestLogger(): RequestHandler {
           event: "http_request",
           ...(traceId ? { traceId } : {}),
           method: req.method,
-          path: req.originalUrl,
+          path: redactSensitiveUrl(req.originalUrl),
           status: res.statusCode,
           durationMs: Number(durationMs.toFixed(3)),
         }),
@@ -120,6 +123,18 @@ export async function createApp() {
         socketReconnectIntervalMs: config.REDIS_SOCKET_RECONNECT_INTERVAL_MS,
       });
       redisStore = new RedisStore({ client });
+      configureStreamTicketStore(client);
+      try {
+        const { client: subscriber } = await createRedisClient(config.REDIS_URL, {
+          socketTimeoutMs: config.REDIS_SOCKET_TIMEOUT_MS,
+          socketReconnectIntervalMs: config.REDIS_SOCKET_RECONNECT_INTERVAL_MS,
+        });
+        configureMessageBus(client, subscriber);
+        console.log("[App] Redis SSE ticket store and pub/sub initialized");
+      } catch (err) {
+        configureMessageBus(client);
+        console.error("[App] Redis SSE pub/sub failed, using local fan-out:", err);
+      }
       console.log("[App] Redis rate limiter initialized");
     } else {
       console.log("[App] Using in-memory rate limiter (REDIS_URL not set)");
@@ -204,6 +219,9 @@ export async function createApp() {
       });
     }
 
+    const reconciliation = await getHealthReconciliation();
+    const reconciliationStatus = reconciliation.status === "never_run" ? {} : { reconciliation };
+
     // Also check indexer staleness: if cursor hasn't advanced recently,
     // return degraded status even if indexer is running
     const indexerStale = await checkIndexerStaleness();
@@ -214,7 +232,28 @@ export async function createApp() {
         indexer: false,
         rpc: true,
         ...replicationStatus,
+        ...reconciliationStatus,
         message: "Indexer has not advanced recently",
+      });
+    }
+
+    if (
+      reconciliationStatus.reconciliation &&
+      (reconciliation.status === "degraded" || reconciliation.status === "stale")
+    ) {
+      return res.status(200).json({
+        status: "degraded",
+        db: true,
+        indexer: true,
+        rpc: true,
+        ...replicationStatus,
+        ...reconciliationStatus,
+        message:
+          reconciliation.lastStatus === "FAILED"
+            ? "Reconciliation last run failed"
+            : reconciliation.status === "stale"
+              ? "Reconciliation has not run recently"
+              : `Reconciliation reported ${reconciliation.mismatchCount} mismatch(es)`,
       });
     }
 
@@ -224,6 +263,7 @@ export async function createApp() {
       indexer: true,
       rpc: true,
       ...replicationStatus,
+      ...reconciliationStatus,
     });
   };
 
@@ -269,6 +309,15 @@ async function checkIndexerStaleness(): Promise<boolean> {
   } catch {
     // If we can't read the cursor, assume stale (conservative)
     return true;
+  }
+}
+
+async function getHealthReconciliation() {
+  try {
+    const { getReconciliationStatus } = await import("./lib/reconciliation");
+    return await getReconciliationStatus();
+  } catch {
+    return { status: "never_run" } as any;
   }
 }
 

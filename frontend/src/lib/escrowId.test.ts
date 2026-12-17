@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseEscrowId } from "./escrowId";
+import { parseEscrowId, parseOnChainDisputeId } from "./escrowId";
 
 describe("parseEscrowId", () => {
   it("parses zero and small positive integers", () => {
@@ -44,5 +44,31 @@ describe("parseEscrowId", () => {
     expect(parseEscrowId(" 1")).toBeNull();
     expect(parseEscrowId("1 ")).toBeNull();
     expect(parseEscrowId(" 1 ")).toBeNull();
+  });
+});
+
+describe("parseOnChainDisputeId", () => {
+  it("accepts 0 and non-negative integer ids across input types", () => {
+    expect(parseOnChainDisputeId(0)).toBe(0n);
+    expect(parseOnChainDisputeId("0")).toBe(0n);
+    expect(parseOnChainDisputeId(0n)).toBe(0n);
+    expect(parseOnChainDisputeId("3")).toBe(3n);
+    expect(parseOnChainDisputeId(3)).toBe(3n);
+    expect(parseOnChainDisputeId(3n)).toBe(3n);
+    expect(parseOnChainDisputeId("18446744073709551615")).toBe(18_446_744_073_709_551_615n);
+  });
+
+  it("returns null for missing, negative, fractional, unsafe or malformed values", () => {
+    expect(parseOnChainDisputeId(null)).toBeNull();
+    expect(parseOnChainDisputeId(undefined)).toBeNull();
+    expect(parseOnChainDisputeId("")).toBeNull();
+    expect(parseOnChainDisputeId("-1")).toBeNull();
+    expect(parseOnChainDisputeId(-1)).toBeNull();
+    expect(parseOnChainDisputeId(-1n)).toBeNull();
+    expect(parseOnChainDisputeId("1.5")).toBeNull();
+    expect(parseOnChainDisputeId(1.5)).toBeNull();
+    expect(parseOnChainDisputeId(Number.MAX_SAFE_INTEGER + 1)).toBeNull();
+    expect(parseOnChainDisputeId("abc")).toBeNull();
+    expect(parseOnChainDisputeId("18446744073709551616")).toBeNull();
   });
 });

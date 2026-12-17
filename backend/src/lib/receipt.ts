@@ -14,7 +14,7 @@
  * it.
  */
 
-import { formatAmount, formatBaseUnitsForAsset, getAsset, sumAmounts, toBaseUnits } from "./assets";
+import { formatAmount, formatBaseUnitsForAsset, getAsset, toBaseUnits } from "./assets";
 
 /** A milestone as the receipt needs it (Prisma's row satisfies this). */
 export interface ReceiptMilestone {
@@ -26,12 +26,25 @@ export interface ReceiptMilestone {
   releasedAt: Date | null;
   /** Amount released so far for partial releases (issue #171). */
   releasedAmount: unknown;
+  /** Partial release preserved across an arbitrated resolution (#502). */
+  preResolutionReleasedAmount?: unknown | null;
 }
 
 /** A dispute as the receipt needs it. */
 export interface ReceiptDispute {
+  id?: string;
+  onChainId?: bigint | number | string | null;
+  status?: string;
   freelancerShare: unknown | null;
   clientShare: unknown | null;
+  /** Exact base-unit shares from the resolution event (#502). */
+  clientShareBaseUnits?: bigint | number | string | null;
+  freelancerShareBaseUnits?: bigint | number | string | null;
+  priorReleasedBaseUnits?: bigint | number | string | null;
+  resolutionLedger?: number | null;
+  resolutionTxHash?: string | null;
+  resolutionEventId?: string | null;
+  resolvedAt?: Date | null;
 }
 
 /** The off-chain job behind an escrow, as the receipt needs it. */
@@ -82,6 +95,7 @@ export interface EscrowReceipt {
     status: string;
     deadline: string | null;
     releasedAt: string | null;
+    preResolutionReleasedAmount?: string;
   }>;
   events: Array<{
     id: string;
@@ -92,10 +106,26 @@ export interface EscrowReceipt {
     createdAt: string;
   }>;
   totals: {
-    /** Sum of the milestones the client has released. */
+    /** Amount released to the freelancer (including prior partial releases). */
     released: string;
     /** What is still held by the escrow. */
     outstanding: string;
+  };
+  /** Exact dispute distribution details, present only when the escrow was disputed (#502). */
+  dispute?: {
+    id?: string;
+    onChainId?: string;
+    status?: string;
+    clientShare: string;
+    freelancerShare: string;
+    priorReleased: string;
+    clientShareBaseUnits: string;
+    freelancerShareBaseUnits: string;
+    priorReleasedBaseUnits: string;
+    resolutionLedger?: number | null;
+    resolutionTxHash?: string | null;
+    resolutionEventId?: string | null;
+    resolvedAt?: string | null;
   };
 }
 
@@ -147,17 +177,90 @@ export function buildEscrowReceipt(
     releasedBase += toBaseUnits(releasedAmountStr, decimals);
   }
 
-  // If dispute was resolved with a split, the freelancer received their share
-  // and the client was refunded. Adjust the released amount to reflect what
-  // the freelancer actually received (freelancerShare of the released amount).
-  const dispute = job.disputes?.[0];
-  if (dispute && dispute.freelancerShare !== null && dispute.freelancerShare !== undefined) {
-    const freelancerShare = toBaseUnits(String(dispute.freelancerShare), decimals);
-    releasedBase = (releasedBase * freelancerShare) / toBaseUnits("100", decimals);
-  }
-
   const totalBase = toBaseUnits(String(job.totalAmount), decimals);
-  const outstandingBase = totalBase > releasedBase ? totalBase - releasedBase : 0n;
+
+  // If the escrow was resolved by a panel, the contract distributes the exact
+  // base-unit shares from the resolution event on top of any partial releases
+  // already paid to the freelancer (#502). Do NOT treat the share as a
+  // percentage: it is an absolute amount.
+  const dispute = job.disputes?.find((d) => d.status === undefined || d.status === "RESOLVED") ?? job.disputes?.[0];
+  let disputeDetail: EscrowReceipt["dispute"] | undefined;
+  let outstandingBase = totalBase > releasedBase ? totalBase - releasedBase : 0n;
+
+  if (dispute) {
+    const parseBase = (value: unknown, fallbackWhole: unknown): bigint | null => {
+      if (value !== null && value !== undefined && value !== "") {
+        try {
+          return BigInt(String(value));
+        } catch {
+          // fall through to whole-unit conversion
+        }
+      }
+      if (fallbackWhole !== null && fallbackWhole !== undefined && fallbackWhole !== "") {
+        return toBaseUnits(String(fallbackWhole), decimals);
+      }
+      return null;
+    };
+
+    const clientShareBase = parseBase(dispute.clientShareBaseUnits, dispute.clientShare);
+    const freelancerShareBase = parseBase(dispute.freelancerShareBaseUnits, dispute.freelancerShare);
+
+    if (clientShareBase !== null || freelancerShareBase !== null) {
+      const clientBaseExact = clientShareBase ?? 0n;
+      const freelancerBaseExact = freelancerShareBase ?? 0n;
+
+      let priorBase: bigint;
+      if (dispute.priorReleasedBaseUnits !== null && dispute.priorReleasedBaseUnits !== undefined) {
+        try {
+          priorBase = BigInt(String(dispute.priorReleasedBaseUnits));
+        } catch {
+          priorBase = 0n;
+        }
+      } else {
+        let milestonePrior = 0n;
+        let hasPriorField = false;
+        for (const milestone of job.milestones) {
+          if (
+            milestone.preResolutionReleasedAmount !== null &&
+            milestone.preResolutionReleasedAmount !== undefined
+          ) {
+            hasPriorField = true;
+            milestonePrior += toBaseUnits(String(milestone.preResolutionReleasedAmount), decimals);
+          }
+        }
+        if (hasPriorField) {
+          priorBase = milestonePrior;
+        } else {
+          const distributed = clientBaseExact + freelancerBaseExact;
+          priorBase = totalBase > distributed ? totalBase - distributed : 0n;
+        }
+      }
+
+      // What the freelancer actually received: prior partial releases + the
+      // resolution's freelancer share.
+      releasedBase = priorBase + freelancerBaseExact;
+      const distributedTotal = priorBase + clientBaseExact + freelancerBaseExact;
+      outstandingBase = totalBase > distributedTotal ? totalBase - distributedTotal : 0n;
+
+      disputeDetail = {
+        ...(dispute.id ? { id: dispute.id } : {}),
+        ...(dispute.onChainId !== null && dispute.onChainId !== undefined
+          ? { onChainId: String(dispute.onChainId) }
+          : {}),
+        ...(dispute.status ? { status: dispute.status } : {}),
+        clientShare: formatAmount(clientBaseExact, decimals),
+        freelancerShare: formatAmount(freelancerBaseExact, decimals),
+        priorReleased: formatAmount(priorBase, decimals),
+        clientShareBaseUnits: clientBaseExact.toString(),
+        freelancerShareBaseUnits: freelancerBaseExact.toString(),
+        priorReleasedBaseUnits: priorBase.toString(),
+        resolutionLedger: dispute.resolutionLedger ?? null,
+        resolutionTxHash: dispute.resolutionTxHash ?? null,
+        resolutionEventId: dispute.resolutionEventId ?? null,
+        resolvedAt: dispute.resolvedAt ? dispute.resolvedAt.toISOString() : null,
+      };
+    }
+  }
 
   return {
     escrowId: String(escrowId),
@@ -181,6 +284,15 @@ export function buildEscrowReceipt(
       status: milestone.status,
       deadline: milestone.deadline ? milestone.deadline.toISOString() : null,
       releasedAt: milestone.releasedAt ? milestone.releasedAt.toISOString() : null,
+      ...(milestone.preResolutionReleasedAmount !== null &&
+      milestone.preResolutionReleasedAmount !== undefined
+        ? {
+            preResolutionReleasedAmount: normalizeAmount(
+              milestone.preResolutionReleasedAmount,
+              decimals,
+            ),
+          }
+        : {}),
     })),
     events: [...events]
       .sort((a, b) => a.ledger - b.ledger)
@@ -199,5 +311,6 @@ export function buildEscrowReceipt(
       released: formatAmount(releasedBase, decimals),
       outstanding: formatAmount(outstandingBase, decimals),
     },
+    ...(disputeDetail ? { dispute: disputeDetail } : {}),
   };
 }

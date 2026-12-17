@@ -18,7 +18,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   authenticate,
+  buildMessageStreamUrl,
   fetchMessages,
+  fetchStreamTicket,
   markMessagesRead,
   sendMessage,
   type MessageApi,
@@ -142,22 +144,48 @@ export default function Conversation({ jobId }: { jobId: string }) {
     userSentMessageRef.current = false;
   }, [messages]);
 
-  // Real-time chat message stream (issue #250: SSE gateway with polling fallback)
+  // Real-time chat message stream (issue #250, hardened in #510).
+  // Each connection exchanges the bearer session for a one-time ticket, builds
+  // the URL from the configured API origin, and reconnects with exponential
+  // backoff + a fresh ticket. Polling stays active as the last-resort fallback.
   useEffect(() => {
     if (!publicKey || typeof EventSource === "undefined") return;
 
     let eventSource: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
     let isCancelled = false;
 
-    async function initStream() {
+    function scheduleReconnect() {
+      if (isCancelled || reconnectTimer !== null) return;
+      const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
+      attempt += 1;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void connectStream();
+      }, delay);
+    }
+
+    async function connectStream() {
+      if (isCancelled) return;
       try {
         const token = await authenticate(publicKey!, signMessage);
         if (isCancelled) return;
 
-        const url = `/api/messages/${encodeURIComponent(jobId)}/stream?token=${encodeURIComponent(token)}`;
-        eventSource = new EventSource(url);
+        const { ticket } = await fetchStreamTicket(jobId, token);
+        if (isCancelled) return;
 
-        eventSource.onmessage = (event) => {
+        const url = buildMessageStreamUrl(jobId, ticket);
+        const source = new EventSource(url);
+        eventSource = source;
+        let opened = false;
+
+        source.onopen = () => {
+          opened = true;
+          attempt = 0;
+        };
+
+        source.onmessage = (event) => {
           try {
             const newMsg = JSON.parse(event.data) as MessageApi;
             if (!newMsg || !newMsg.id) return;
@@ -175,20 +203,33 @@ export default function Conversation({ jobId }: { jobId: string }) {
           }
         };
 
-        eventSource.onerror = () => {
-          // Close on error; polling provides uninterrupted fallback
-          eventSource?.close();
+        const handleAuthError = () => {
+          source.close();
+          if (eventSource === source) eventSource = null;
+          if (opened) attempt = 0;
+          scheduleReconnect();
+        };
+        if (typeof source.addEventListener === "function") {
+          source.addEventListener("auth-error", handleAuthError);
+        }
+
+        source.onerror = () => {
+          source.close();
+          if (eventSource === source) eventSource = null;
+          scheduleReconnect();
         };
       } catch {
-        // Fall back to polling
+        if (!isCancelled) scheduleReconnect();
       }
     }
 
-    void initStream();
+    void connectStream();
 
     return () => {
       isCancelled = true;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       eventSource?.close();
+      eventSource = null;
     };
   }, [jobId, publicKey, signMessage]);
 

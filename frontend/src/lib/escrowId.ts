@@ -36,3 +36,23 @@ export function parseEscrowId(s: string): bigint | null {
     return null;
   }
 }
+
+/**
+ * Parse an on-chain dispute id from API JSON without substituting anything else
+ * (issue #511). A dispute id is its own counter, independent from escrow ids;
+ * `0` is a valid id and must not be treated as missing.
+ */
+export function parseOnChainDisputeId(
+  value: string | number | bigint | null | undefined,
+): bigint | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "bigint") {
+    return value >= 0n && value <= U64_MAX ? value : null;
+  }
+  if (typeof value === "number") {
+    if (!Number.isInteger(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) return null;
+    return BigInt(value);
+  }
+  if (typeof value === "string") return parseEscrowId(value);
+  return null;
+}

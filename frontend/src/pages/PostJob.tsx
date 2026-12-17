@@ -26,7 +26,12 @@ import FiatEstimate from "../components/FiatEstimate";
 import { useEscrow, type CreateAndFundResult } from "../hooks/useEscrow";
 import { useWallet } from "../hooks/wallet-context";
 import { ASSETS, formatAmount, getAsset, toBaseUnits } from "../lib/assets";
-import { authenticate, createJob, linkEscrowId } from "../lib/api";
+import {
+  authenticate,
+  createJob,
+  fetchJobByEscrow,
+  linkEscrowId,
+} from "../lib/api";
 import { freelancerFromInvite } from "../lib/invite";
 import { estimateFiat } from "../lib/prices";
 import { useFiatRates } from "../hooks/useFiatRates";
@@ -39,18 +44,18 @@ import {
   saveTemplate,
   type MilestoneTemplate,
 } from "../lib/templates";
-
-/** Key used to persist a pending escrow result across page reloads. */
-const PENDING_ESCROW_KEY = "postjob_pending_escrow";
+import {
+  DEFAULT_RECOVERY_TTL_MS,
+  RECOVERY_SCHEMA_VERSION,
+  clearPendingEscrow,
+  readPendingEscrow,
+  savePendingEscrow,
+  type PendingEscrowForm,
+  type PendingEscrowRecord,
+} from "../lib/recovery";
 
 /** Key used to persist the job draft form state. */
 const DRAFT_KEY = "postjob_draft";
-
-interface PendingEscrow {
-  id: string;
-  escrowId: number;
-  hash: string;
-}
 
 interface JobDraft {
   title: string;
@@ -81,7 +86,7 @@ function amountToBaseUnits(value: string, decimals: number): bigint {
 }
 
 export default function PostJob() {
-  const { createAndFund, isPending, error } = useEscrow();
+  const { createAndFund, fundEscrow, getEscrow, isPending, error } = useEscrow();
   const { publicKey, connect, connecting, signMessage } = useWallet();
 
   // Load draft from localStorage or use defaults
@@ -128,14 +133,7 @@ export default function PostJob() {
   const [rows, setRows] = useState<MilestoneRow[]>(draft.rows);
   const [created, setCreated] = useState<CreateAndFundResult | null>(null);
   const [recordError, setRecordError] = useState<string | null>(null);
-  const [pendingEscrow, setPendingEscrow] = useState<PendingEscrow | null>(() => {
-    try {
-      const raw = localStorage.getItem(PENDING_ESCROW_KEY);
-      return raw ? (JSON.parse(raw) as PendingEscrow) : null;
-    } catch {
-      return null;
-    }
-  });
+  const [pendingEscrow, setPendingEscrow] = useState<PendingEscrowRecord | null>(null);
   const [isRetrying, setIsRetrying] = useState(false);
   const [templates, setTemplates] = useState<MilestoneTemplate[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState("");
@@ -158,6 +156,12 @@ export default function PostJob() {
     };
     localStorage.setItem(DRAFT_KEY, JSON.stringify(currentDraft));
   }, [title, description, freelancer, assetSymbol, expiryDays, selectedTags, rows]);
+
+  // Pending recovery records are scoped to the connected wallet and expire
+  // (issue #509); read/validate whenever the wallet changes.
+  useEffect(() => {
+    setPendingEscrow(readPendingEscrow(publicKey));
+  }, [publicKey]);
 
   // Warn before unload if the draft has unsaved changes
   useEffect(() => {
@@ -286,57 +290,125 @@ export default function PostJob() {
     setTemplateNote("Template deleted.");
   }
 
+  function persistPending(record: PendingEscrowRecord): PendingEscrowRecord {
+    savePendingEscrow(record);
+    setPendingEscrow(record);
+    return record;
+  }
+
   /**
-   * Links the off-chain job record to an already-funded on-chain escrow.
-   * Called both from handleSubmit (first attempt) and the retry button.
+   * Links the off-chain job record to an already-funded on-chain escrow
+   * (issue #509). All identifiers come from the versioned recovery record:
+   * `dbJobId` is the off-chain job id and `escrowId` is the on-chain counter.
+   * They are never interchanged.
+   *
+   * A retry first checks whether the escrow is already linked (the previous
+   * link call may have succeeded before the response was lost), reuses a job
+   * row created by an earlier attempt, and only creates one when neither exists.
    */
-  async function linkOffChain(
-    result: CreateAndFundResult,
-    formData: {
-      title: string;
-      description: string;
-      expirySeconds: number;
-      milestones: Array<{ description: string; amount: string; deadline: string }>;
-    },
-  ) {
+  async function linkOffChain(record: PendingEscrowRecord): Promise<boolean> {
     setRecordError(null);
     try {
-      const token = await authenticate(publicKey!, signMessage);
-      const expiresAt = new Date(formData.expirySeconds * 1000).toISOString();
-      const job = await createJob(
-        {
-          title: formData.title,
-          description: formData.description,
-          asset: asset.symbol,
-          tags: selectedTags,
-          expiresAt,
-          milestones: formData.milestones,
-        },
-        token,
-      );
-      await linkEscrowId(job.id, Number(result.id), token);
-      // Success — remove the recovery entry so the retry banner disappears.
-      localStorage.removeItem(PENDING_ESCROW_KEY);
+      const token = await authenticate(record.wallet, signMessage);
+      const numericEscrowId = Number(record.escrowId);
+
+      // Verify linkage first so a recovered attempt never creates a duplicate
+      // job for an escrow that is already attached to one.
+      const existing = await fetchJobByEscrow(BigInt(record.escrowId));
+      if (existing?.id) {
+        clearPendingEscrow();
+        setPendingEscrow(null);
+        localStorage.removeItem(DRAFT_KEY);
+        setCreated({
+          id: BigInt(record.escrowId),
+          hash: record.fundTxHash ?? record.createTxHash,
+          createHash: record.createTxHash,
+        });
+        return true;
+      }
+
+      let jobId = record.dbJobId;
+      if (!jobId) {
+        const expiresAt = new Date(record.form.expirySeconds * 1000).toISOString();
+        const job = await createJob(
+          {
+            title: record.form.title,
+            description: record.form.description,
+            asset: record.assetSymbol,
+            tags: record.tags,
+            expiresAt,
+            milestones: record.form.milestones,
+          },
+          token,
+          // Stable per funded escrow: replaying a lost create response returns
+          // the same job row instead of creating a duplicate (#509).
+          `postjob-create-${record.wallet}-${record.escrowId}`,
+        );
+        jobId = job.id;
+        // Persist the job id before linking so a failed link can retry the
+        // link without creating a second job.
+        record = persistPending({ ...record, dbJobId: jobId });
+      }
+
+      await linkEscrowId(jobId, numericEscrowId, token);
+      clearPendingEscrow();
       setPendingEscrow(null);
-      // Clear the draft since the job was successfully created
       localStorage.removeItem(DRAFT_KEY);
+      setCreated({
+        id: BigInt(record.escrowId),
+        hash: record.fundTxHash ?? record.createTxHash,
+        createHash: record.createTxHash,
+      });
+      return true;
     } catch (e) {
       setRecordError(
         e instanceof Error ? e.message : "Could not save the job record",
       );
+      return false;
     }
   }
 
-  /** Retry linking an already-funded escrow whose off-chain record was not saved. */
+  /** Retry or resume a pending escrow recovery (issue #509). */
   async function handleRetryLink() {
-    if (!pendingEscrow || !publicKey) return;
+    if (!pendingEscrow || !publicKey || pendingEscrow.wallet !== publicKey) return;
     setIsRetrying(true);
+    let record = pendingEscrow;
     try {
-      const token = await authenticate(publicKey, signMessage);
-      await linkEscrowId(pendingEscrow.id, pendingEscrow.escrowId, token);
-      localStorage.removeItem(PENDING_ESCROW_KEY);
-      setPendingEscrow(null);
-      setRecordError(null);
+      if (record.stage === "created") {
+        // Verify on-chain state before funding: a lost response may hide that
+        // the fund transaction already landed, and funding again would fail or
+        // strand state. Never create a second escrow.
+        let currentStatus: string;
+        try {
+          const view = await getEscrow(BigInt(record.escrowId));
+          currentStatus = view.status;
+        } catch (e) {
+          setRecordError(
+            `Could not verify escrow #${record.escrowId} on-chain: ${
+              e instanceof Error ? e.message : "unknown error"
+            }`,
+          );
+          return;
+        }
+        if (currentStatus === "Created") {
+          const funded = await fundEscrow(BigInt(record.escrowId));
+          if (!funded) {
+            setRecordError("Funding the existing escrow did not complete. Try again.");
+            return;
+          }
+          record = persistPending({
+            ...record,
+            stage: "funded",
+            fundTxHash: funded.hash,
+          });
+        } else {
+          record = persistPending({
+            ...record,
+            stage: "funded",
+          });
+        }
+      }
+      await linkOffChain(record);
     } catch (e) {
       setRecordError(
         e instanceof Error ? e.message : "Retry failed — please try again",
@@ -353,49 +425,21 @@ export default function PostJob() {
       return;
     }
     if (!asset.contractId) return;
+    if (pendingEscrow) {
+      setRecordError("Complete the pending escrow recovery before creating another job.");
+      return;
+    }
     if (rows.some((r) => !(Number(r.amount) > 0))) return;
     if (rows.some((r) => getDeadlineError(r.deadline) !== null)) return;
 
     setRecordError(null);
     const expirySeconds = Math.floor(Date.now() / 1000) + Number(expiryDays) * 86400;
     const expiry = BigInt(expirySeconds);
-
-    // 1. On-chain: create + fund the escrow.
-    const result = await createAndFund(
-      freelancer.trim(),
-      asset.contractId,
-      rows.map((r) => {
-        let deadline = 0n;
-        if (r.deadline && r.deadline.trim()) {
-          const sec = Math.floor(new Date(r.deadline).getTime() / 1000);
-          if (!isNaN(sec) && sec > 0) {
-            deadline = BigInt(sec);
-          }
-        }
-        return {
-          amount: toBaseUnits(r.amount, asset.decimals),
-          deadline,
-        };
-      }),
-      expiry,
-    );
-    if (!result) return;
-    setCreated(result);
-
-    // Persist the escrow result to localStorage immediately so the user can
-    // recover if the off-chain step fails and the page is closed or refreshed.
-    const pending: PendingEscrow = {
-      id: result.id.toString(),
-      escrowId: Number(result.id),
-      hash: result.hash,
-    };
-    localStorage.setItem(PENDING_ESCROW_KEY, JSON.stringify(pending));
-
-    // 2. Off-chain: store the job record (and its asset) and link the escrow.
     const expiresAt = new Date(expirySeconds * 1000).toISOString();
-    await linkOffChain(result, {
+    const form: PendingEscrowForm = {
       title: title.trim(),
       description: description.trim(),
+      freelancer: freelancer.trim(),
       expirySeconds,
       milestones: rows.map((r, i) => {
         let milestoneDeadline = expiresAt;
@@ -414,7 +458,67 @@ export default function PostJob() {
           deadline: milestoneDeadline,
         };
       }),
+    };
+    const now = Date.now();
+    const recordBase = {
+      version: RECOVERY_SCHEMA_VERSION,
+      wallet: publicKey,
+      createdAt: now,
+      expiresAt: now + DEFAULT_RECOVERY_TTL_MS,
+      assetSymbol: asset.symbol,
+      tags: selectedTags,
+      form,
+      dbJobId: null,
+      fundTxHash: null,
+    } as const;
+
+    // 1. On-chain: create + fund the escrow. As soon as `create` confirms, the
+    // pending record captures the escrow id and tx hash so a failed fund can
+    // resume without creating a second escrow.
+    const result = await createAndFund(
+      form.freelancer,
+      asset.contractId,
+      rows.map((r) => {
+        let deadline = 0n;
+        if (r.deadline && r.deadline.trim()) {
+          const sec = Math.floor(new Date(r.deadline).getTime() / 1000);
+          if (!isNaN(sec) && sec > 0) {
+            deadline = BigInt(sec);
+          }
+        }
+        return {
+          amount: toBaseUnits(r.amount, asset.decimals),
+          deadline,
+        };
+      }),
+      expiry,
+      {
+        onCreated: ({ id, createHash }) => {
+          persistPending({
+            ...recordBase,
+            stage: "created",
+            escrowId: id.toString(),
+            createTxHash: createHash,
+            fundTxHash: null,
+          });
+        },
+      },
+    );
+    if (!result) return;
+    setCreated(result);
+
+    // Persist the funded stage too (also covers hook doubles that resolve
+    // without invoking the progress callback).
+    const pending = persistPending({
+      ...recordBase,
+      stage: "funded",
+      escrowId: result.id.toString(),
+      createTxHash: result.createHash ?? result.hash,
+      fundTxHash: result.hash,
     });
+
+    // 2. Off-chain: store the job record (and its asset) and link the escrow.
+    await linkOffChain(pending);
   }
 
   return (
@@ -699,7 +803,7 @@ export default function PostJob() {
         <button
           type="submit"
           className="btn-primary"
-          disabled={isPending("create") || connecting || !asset.contractId}
+          disabled={isPending("create") || connecting || !asset.contractId || pendingEscrow !== null}
           aria-busy={isPending("create")}
         >
           {isPending("create")
@@ -727,7 +831,7 @@ export default function PostJob() {
       {recordError && (
         <p role="alert" aria-live="assertive" className="alert alert-error">
           On-chain escrow created, but the job record was not saved: {recordError}
-          {pendingEscrow && publicKey && (
+          {pendingEscrow && publicKey === pendingEscrow.wallet && (
             <>
               {" "}
               <button
@@ -737,40 +841,64 @@ export default function PostJob() {
                 disabled={isRetrying}
                 aria-busy={isRetrying}
               >
-                {isRetrying ? "Retrying…" : "Retry Linking"}
+                {isRetrying ? "Retrying…" : "Resume Recovery"}
               </button>{" "}
               <span className="muted">
                 (escrow #{pendingEscrow.escrowId}, tx{" "}
-                <TransactionLink hash={pendingEscrow.hash} />
-                )
+                <TransactionLink hash={pendingEscrow.fundTxHash ?? pendingEscrow.createTxHash} />
+                {pendingEscrow.dbJobId ? `, job ${pendingEscrow.dbJobId}` : ""})
               </span>
             </>
           )}
         </p>
       )}
 
-      {/* Recovery banner shown on page reload when a previous funding succeeded
-          but the off-chain linking step was not completed. */}
+      {/* Recovery banner shown on reload when a previous step succeeded but a
+          later one did not (issue #509). Wallet-scoped and expirable. */}
       {pendingEscrow && !recordError && !created && (
         <div role="alert" aria-live="polite" className="alert alert-error">
-          <strong>Unlinked escrow detected.</strong> A previous funding transaction
-          (escrow #{pendingEscrow.escrowId},{" "}
-          <TransactionLink hash={pendingEscrow.hash} />
-          ) was not linked to a job record. Connect your wallet and click{" "}
-          <strong>Retry Linking</strong> to recover.
-          {publicKey && (
+          <strong>
+            {pendingEscrow.stage === "created"
+              ? "Incomplete escrow funding detected."
+              : "Unlinked escrow detected."}
+          </strong>{" "}
+          {pendingEscrow.stage === "created" ? (
             <>
-              {" "}
+              Escrow #{pendingEscrow.escrowId} was created but not funded (create tx{" "}
+              <TransactionLink hash={pendingEscrow.createTxHash} />
+              ). Recovery will verify the escrow on-chain, fund the existing escrow,
+              and link the job record without creating a duplicate.
+            </>
+          ) : (
+            <>
+              Escrow #{pendingEscrow.escrowId} is funded (fund tx{" "}
+              <TransactionLink hash={pendingEscrow.fundTxHash ?? pendingEscrow.createTxHash} />
+              ){" "}
+              {pendingEscrow.dbJobId
+                ? `and off-chain job ${pendingEscrow.dbJobId} exists, but the link did not complete.`
+                : "but no off-chain job record was linked."}{" "}
+              Recovery resumes from the recorded stage without creating a duplicate
+              escrow or job.
+            </>
+          )}{" "}
+          {publicKey === pendingEscrow.wallet ? (
+            <>
               <button
                 type="button"
                 className="btn-primary"
                 onClick={handleRetryLink}
-                disabled={isRetrying}
+                disabled={isRetrying || (pendingEscrow.stage === "created" && isPending("fund", pendingEscrow.escrowId))}
                 aria-busy={isRetrying}
               >
-                {isRetrying ? "Retrying…" : "Retry Linking"}
+                {isRetrying
+                  ? "Resuming…"
+                  : pendingEscrow.stage === "created"
+                    ? "Resume Funding & Linking"
+                    : "Resume Linking"}
               </button>
             </>
+          ) : (
+            <span className="muted">Connect the wallet that created this escrow to recover it.</span>
           )}
         </div>
       )}

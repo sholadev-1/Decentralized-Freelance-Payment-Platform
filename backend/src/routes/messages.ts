@@ -17,18 +17,28 @@
  */
 
 import { Router } from "express";
-import { EventEmitter } from "node:events";
 import { z } from "zod";
+import { config } from "../config";
 import { prisma } from "../db";
 import { requireAuth, verifyAuthToken } from "../middleware/auth";
 import { validate } from "../middleware/validate";
 import { AppError } from "../middleware/errorHandler";
 import { validateAndSanitizeMessageBody } from "../lib/sanitizer";
+import { messageEmitter, publishMessageEvent } from "../lib/messageBus";
+import { consumeStreamTicket, issueStreamTicket } from "../lib/streamTickets";
 
 export const messagesRouter = Router();
+export { messageEmitter };
 
-export const messageEmitter = new EventEmitter();
-messageEmitter.setMaxListeners(0);
+const activeStreams = {
+  total: 0,
+  byAddress: new Map<string, number>(),
+};
+
+export function resetActiveStreamsForTests(): void {
+  activeStreams.total = 0;
+  activeStreams.byAddress.clear();
+}
 
 /** A message body is a chat line, not a document. */
 export const sendMessageSchema = z.object({
@@ -114,17 +124,64 @@ messagesRouter.get("/unread", requireAuth, async (_req, res, next) => {
   }
 });
 
-// GET /api/messages/:jobId/stream (issue #250: real-time chat SSE stream)
+// POST /api/messages/:jobId/stream-ticket (issue #510)
+//
+// Native EventSource cannot attach an Authorization header, so the client
+// exchanges its short-lived bearer session for an opaque single-use ticket.
+// The long-lived JWT never appears in a URL.
+messagesRouter.post("/:jobId/stream-ticket", requireAuth, async (req, res, next) => {
+  try {
+    const address = res.locals.stellarAddress;
+    await loadParticipantJob(req.params.jobId, address);
+
+    const authHeader = req.headers.authorization;
+    if (!authHeader?.startsWith("Bearer ")) {
+      throw new AppError(401, "Missing authorization header");
+    }
+    const token = authHeader.slice(7);
+    const { ticket, expiresInSeconds } = await issueStreamTicket(
+      req.params.jobId,
+      address,
+      token,
+    );
+    res.status(201).json({ ticket, expiresInSeconds });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/messages/:jobId/stream (issue #250, hardened in #510)
 messagesRouter.get("/:jobId/stream", async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
-    const token =
-      (typeof req.query.token === "string" ? req.query.token : undefined) ||
-      (authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : undefined);
-
-    if (!token) {
-      throw new AppError(401, "Missing authorization token");
+    if (typeof req.query.token === "string") {
+      throw new AppError(
+        401,
+        "Query token authentication is no longer supported; request a short-lived stream ticket first",
+      );
     }
+
+    const ticketParam = typeof req.query.ticket === "string" ? req.query.ticket : undefined;
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : undefined;
+
+    if (!ticketParam && !bearerToken) {
+      throw new AppError(401, "Missing stream ticket");
+    }
+
+    let token = bearerToken;
+    let ticketAddress: string | undefined;
+    if (ticketParam) {
+      const ticket = await consumeStreamTicket(ticketParam);
+      if (!ticket) {
+        throw new AppError(401, "Invalid or expired stream ticket");
+      }
+      if (ticket.jobId !== req.params.jobId) {
+        throw new AppError(401, "Stream ticket is not valid for this job");
+      }
+      token = ticket.token;
+      ticketAddress = ticket.address;
+    }
+    if (!token) throw new AppError(401, "Missing stream ticket");
 
     let address: string;
     try {
@@ -133,8 +190,70 @@ messagesRouter.get("/:jobId/stream", async (req, res, next) => {
       if (err instanceof AppError) throw err;
       throw new AppError(401, "Invalid or expired token");
     }
+    if (ticketAddress && ticketAddress !== address) {
+      throw new AppError(401, "Invalid or expired stream ticket");
+    }
 
     await loadParticipantJob(req.params.jobId, address);
+
+    if (activeStreams.total >= config.SSE_MAX_CONNECTIONS) {
+      throw new AppError(429, "Too many active message streams; retry shortly");
+    }
+    const userConnections = activeStreams.byAddress.get(address) ?? 0;
+    if (userConnections >= config.SSE_MAX_CONNECTIONS_PER_USER) {
+      throw new AppError(429, "Too many active message streams for this account");
+    }
+
+    activeStreams.total += 1;
+    activeStreams.byAddress.set(address, userConnections + 1);
+    let closed = false;
+
+    const heartbeat = setInterval(() => {
+      if (!closed && !res.writableEnded) {
+        res.write(": heartbeat\n\n");
+      }
+    }, config.SSE_HEARTBEAT_INTERVAL_MS);
+    heartbeat.unref?.();
+
+    let revalidating = false;
+    const revalidate = setInterval(() => {
+      if (closed || revalidating) return;
+      revalidating = true;
+      void verifyAuthToken(token)
+        .then((current) => {
+          if (current !== address) throw new Error("session address changed");
+        })
+        .catch(() => {
+          cleanup();
+          if (!res.writableEnded) {
+            res.write("event: auth-error\ndata: {\"code\":\"SESSION_INVALID\"}\n\n");
+            res.end();
+          }
+        })
+        .finally(() => {
+          revalidating = false;
+        });
+    }, config.SSE_AUTH_REVALIDATION_INTERVAL_MS);
+    revalidate.unref?.();
+
+    const onMessage = (msg: unknown) => {
+      const m = msg as { jobId?: string };
+      if (m && m.jobId === req.params.jobId && !closed && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify(msg)}\n\n`);
+      }
+    };
+
+    function cleanup(): void {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      clearInterval(revalidate);
+      messageEmitter.off("message", onMessage);
+      activeStreams.total = Math.max(0, activeStreams.total - 1);
+      const remaining = (activeStreams.byAddress.get(address) ?? 1) - 1;
+      if (remaining <= 0) activeStreams.byAddress.delete(address);
+      else activeStreams.byAddress.set(address, remaining);
+    }
 
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -143,21 +262,14 @@ messagesRouter.get("/:jobId/stream", async (req, res, next) => {
       "X-Accel-Buffering": "no",
     });
 
-    res.write(": connected\n\n");
-
-    const onMessage = (msg: unknown) => {
-      const m = msg as { jobId?: string };
-      if (m && m.jobId === req.params.jobId) {
-        res.write(`data: ${JSON.stringify(msg)}\n\n`);
-      }
-    };
-
+    res.write("retry: 3000\n\n: connected\n\n");
     messageEmitter.on("message", onMessage);
 
     req.on("close", () => {
-      messageEmitter.off("message", onMessage);
-      res.end();
+      cleanup();
+      if (!res.writableEnded) res.end();
     });
+    res.on("close", cleanup);
   } catch (err) {
     next(err);
   }
@@ -204,8 +316,8 @@ messagesRouter.post("/:jobId", requireAuth, validate(sendMessageSchema), async (
       data: { jobId: job.id, senderId, body },
     });
 
-    // Publish new message event directly to connected SSE stream listeners (issue #250)
-    messageEmitter.emit("message", {
+    // Publish to local listeners and, when configured, other replicas (#250, #510).
+    publishMessageEvent({
       ...message,
       sender: { stellarAddress: address, displayName: null },
     });

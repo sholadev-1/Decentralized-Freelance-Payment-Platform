@@ -87,9 +87,18 @@ of the state tables keeps a transaction hash.
 > `remove_arbitrator` bumps the panel version (like `set_panel`); `add_arbitrator`
 > does not, so votes already cast stay valid when a seat is added.
 >
-> An `Approved` vote is only valid for the `panel_version` it was cast under:
-> `arbitrate` ignores votes from older versions, and the backend flags them
-> `validForActivePanel: false` in `GET /api/disputes/:id/approvals`.
+> The backend mirrors `approved` events into `DisputeApproval` rows keyed by
+> `(dispute_id, panel_version, arbitrator)` and exposes `approvalProgress` on
+> `GET /api/disputes/:id`. `dispute_resolved` and `resolved` carry the exact
+> `i128` base-unit shares; the indexer stores them alongside the human-unit
+> decimals, preserves any prior `release_partial` history, and guarantees
+> idempotent replay so a re-delivered event cannot double-release funds or
+> duplicate notifications.
+>
+> Discovery and configuration events (`threshold_updated`, `arbitrator_added`,
+> `arbitrator_removed`, `code_updated`, `dispute_contract_updated`,
+> `dispute_contract_proposed`, `dispute_contract_cancelled`) are mirrored into
+> `DisputeConfigState` and audited in `ContractConfigEvent`.
 
 ## Reputation — `contracts/reputation`
 

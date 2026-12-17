@@ -433,8 +433,10 @@ Two findings are documented rather than silenced, each with a way out:
 
 - `contracts/.cargo/audit.toml` ignores RUSTSEC-2026-0387 (timing variability
   in crypto-bigint 0.5.5, reachable only through soroban-env-host; no patched
-  0.5.x exists). Delete the entry when the workspace moves to soroban-sdk 30,
-  which pulls crypto-bigint 0.7.
+  0.5.x exists) and RUSTSEC-2026-0620 (AVX-512 arithmetic bug in
+  curve25519-dalek 4.1.3, reachable only through soroban-env-host; the fixed
+  5.1.0 needs ed25519-dalek 3.x). Delete both entries when the workspace moves
+  to soroban-sdk 30, which pulls crypto-bigint 0.7 and the newer dalek stack.
 - The backend and frontend manifests force `toml` to 5.0.1 with an npm
   `overrides` entry. `@stellar/stellar-sdk` 12 still declares `toml@^3.0.0`, and
   that line carries a prototype-pollution advisory. Drop the override once the

@@ -103,10 +103,19 @@ export function normalizeDisputeStatus(status: unknown): string {
 export interface SubmitResult {
   hash: string;
   result: unknown;
-}  /** Result of `createAndFund`; `hash` is the (last) `fund` transaction. */
+}
+
+/** Callback progress after the `create` transaction confirms, before `fund`. */
+export interface CreateAndFundProgress {
+  id: bigint;
+  createHash: string;
+}
+
+/** Result of `createAndFund`; `hash` is the (last) `fund` transaction. */
 export interface CreateAndFundResult {
   id: bigint;
   hash: string;
+  createHash?: string;
 }
 
 /**
@@ -120,17 +129,33 @@ export interface OpenDisputeResult {
   disputeId: bigint;
 }
 
+/** Optional progress hooks so callers can persist each on-chain stage (#509). */
+export interface OpenDisputeOptions {
+  onOpened?: (progress: { openTxHash: string }) => void | Promise<void>;
+  onRaised?: (progress: { raiseTxHash: string; disputeId: bigint }) => void | Promise<void>;
+}
+
 /**
  * The kinds of state-changing operation the hook can have in flight. Reads are
  * not here: they are public, so they are not tracked as an operation and never
  * gate a background poll.
  */
-export type OpKind = "create" | "release" | "dispute" | "reclaim" | "rate" | "cancel";
+export type OpKind =
+  | "create"
+  | "fund"
+  | "release"
+  | "dispute"
+  | "resolve"
+  | "reclaim"
+  | "rate"
+  | "cancel";
 
 const WRITE_KINDS: OpKind[] = [
   "create",
+  "fund",
   "release",
   "dispute",
+  "resolve",
   "reclaim",
   "rate",
   "cancel",
@@ -848,7 +873,13 @@ export function useEscrow() {
    * Returns the id and the fund hash.
    */
   const createAndFund = useCallback(
-    (freelancer: string, token: string, milestones: MilestoneInput[], expiry: bigint) =>
+    (
+      freelancer: string,
+      token: string,
+      milestones: MilestoneInput[],
+      expiry: bigint,
+      options?: { onCreated?: (progress: CreateAndFundProgress) => void | Promise<void> },
+    ) =>
       run("create", freelancer, async (pk): Promise<CreateAndFundResult> => {
         const escrow = CONTRACT_ADDRESSES.escrow;
         const asset = assetForContractId(token);
@@ -876,9 +907,24 @@ export function useEscrow() {
           meta,
         );
         const id = BigInt(created.result as bigint | number | string);
+        // Persist the created escrow before funding so a failed or interrupted
+        // fund can resume without creating a second escrow (issue #509).
+        await options?.onCreated?.({ id, createHash: created.hash });
         const funded = await submit(pk, escrow, "fund", [scU64(id)], "fund escrow", meta);
-        return { id, hash: funded.hash };
+        return { id, hash: funded.hash, createHash: created.hash };
       }),
+    [run, submit],
+  );
+
+  /**
+   * Fund an already-created escrow (issue #509 resume path). Never creates a
+   * second escrow; callers verify the escrow is still `Created` before calling.
+   */
+  const fundEscrow = useCallback(
+    (escrowId: bigint, meta?: ToastMeta) =>
+      run("fund", `${escrowId}`, (pk) =>
+        submit(pk, CONTRACT_ADDRESSES.escrow, "fund", [scU64(escrowId)], "fund escrow", meta),
+      ),
     [run, submit],
   );
 
@@ -930,12 +976,13 @@ export function useEscrow() {
    * handed back so the caller can record it against the off-chain row.
    */
   const openDispute = useCallback(
-    (escrowId: bigint, reason: string) =>
+    (escrowId: bigint, reason: string, options?: OpenDisputeOptions) =>
       run("dispute", `${escrowId}`, async (pk): Promise<OpenDisputeResult> => {
-        await submit(pk, CONTRACT_ADDRESSES.escrow, "open_dispute", [
+        const opened = await submit(pk, CONTRACT_ADDRESSES.escrow, "open_dispute", [
           scU64(escrowId),
           scAddress(pk),
         ], "open dispute");
+        await options?.onOpened?.({ openTxHash: opened.hash });
         const raised = await submit(pk, CONTRACT_ADDRESSES.dispute, "raise", [
           scU64(escrowId),
           scAddress(CONTRACT_ADDRESSES.escrow),
@@ -946,6 +993,29 @@ export function useEscrow() {
         // the contract's return value does not survive submission, and it is the
         // only way to learn the id without waiting for the indexer to see the
         // `raised` event.
+        const disputeId = BigInt(raised.result as bigint | number | string);
+        await options?.onRaised?.({ raiseTxHash: raised.hash, disputeId });
+        return {
+          hash: raised.hash,
+          disputeId,
+        };
+      }),
+    [run, submit],
+  );
+
+  /**
+   * Raise an on-chain dispute for an escrow that is already `Disputed`
+   * (issue #509 resume path after `open_dispute` confirmed but `raise` failed).
+   */
+  const raiseDispute = useCallback(
+    (escrowId: bigint, reason: string) =>
+      run("dispute", `${escrowId}`, async (pk): Promise<OpenDisputeResult> => {
+        const raised = await submit(pk, CONTRACT_ADDRESSES.dispute, "raise", [
+          scU64(escrowId),
+          scAddress(CONTRACT_ADDRESSES.escrow),
+          scAddress(pk),
+          scString(reason),
+        ], "raise dispute");
         return {
           hash: raised.hash,
           disputeId: BigInt(raised.result as bigint | number | string),
@@ -1196,12 +1266,35 @@ export function useEscrow() {
     [run, submit],
   );
 
+  /**
+   * Finalize a dispute once the panel threshold has approved a split
+   * (issue #512). `arbitrate` checks the approvals on-chain and then moves the
+   * escrow to Completed/Refunded through the dispute contract.
+   */
+  const resolveDispute = useCallback(
+    (disputeId: bigint, clientShare: bigint, freelancerShare: bigint, meta?: ToastMeta) =>
+      run("resolve", `${disputeId}`, (pk) =>
+        submit(
+          pk,
+          CONTRACT_ADDRESSES.dispute,
+          "arbitrate",
+          [scU64(disputeId), scI128(clientShare), scI128(freelancerShare)],
+          "finalize dispute",
+          meta,
+        ),
+      ),
+    [run, submit],
+  );
+
   return {
     createAndFund,
+    fundEscrow,
     releaseMilestone,
     releasePartial,
     openDispute,
+    raiseDispute,
     approveDisputeSplit,
+    resolveDispute,
     reclaimDisputed,
     reclaimExpired,
     reclaimMilestone,
