@@ -1,4 +1,4 @@
-/** `EscrowError` discriminants from contracts/interface/src/lib.rs (1–22). */
+/** `EscrowError` discriminants from contracts/interface/src/lib.rs (1–26). */
 export const ESCROW_ERROR_MESSAGES: Readonly<Record<number, string>> = {
   1: "This escrow could not be found.",
   2: "This action is not allowed in the escrow's current state.",
@@ -22,9 +22,13 @@ export const ESCROW_ERROR_MESSAGES: Readonly<Record<number, string>> = {
   20: "There is no pending dispute contract change.",
   21: "The dispute contract change is still timelocked.",
   22: "The dispute contract address is invalid.",
+  23: "You need enough balance to cover the refundable dispute bond.",
+  24: "You have reached the maximum number of active disputes.",
+  25: "The dispute bond must not be negative.",
+  26: "This dispute has no bond to forfeit.",
 };
 
-/** `DisputeError` discriminants from contracts/dispute/src/lib.rs (1–14). */
+/** `DisputeError` discriminants from contracts/dispute/src/lib.rs (1–16). */
 export const DISPUTE_ERROR_MESSAGES: Readonly<Record<number, string>> = {
   1: "This dispute could not be found.",
   2: "This dispute contract is already initialized.",
@@ -40,6 +44,8 @@ export const DISPUTE_ERROR_MESSAGES: Readonly<Record<number, string>> = {
   12: "The approval threshold is invalid.",
   13: "Not enough arbitrators have approved this payout.",
   14: "Dispute actions are temporarily paused.",
+  15: "That arbitrator is already on the panel.",
+  16: "That arbitrator is not on the panel.",
 };
 
 /** `ReputationError` discriminants from contracts/reputation/src/lib.rs (1–10). */

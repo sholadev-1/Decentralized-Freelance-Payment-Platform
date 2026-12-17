@@ -35,7 +35,11 @@ of the state tables keeps a transaction hash.
 | `Cancelled` | `cancelled` | `escrow_id: u64` | `client: Address` | `cancel` — client closes an unfunded `Created` escrow; `Created` → `Cancelled`. |
 | `MilestoneReleased` | `milestone_released` | `escrow_id: u64` | `index: u32`, `amount: i128` | `release_milestone` / `release_partial` — pays `amount` to freelancer while `Active`; when all milestones are paid out, `Active` → `Completed`. |
 | `MilestoneReclaimed` | `milestone_reclaimed` | `escrow_id: u64` | `index: u32`, `amount: i128` | `reclaim_milestone` — client refunds one overdue milestone's unreleased remainder once its own `deadline` has passed; the escrow becomes `Refunded` when nothing is left outstanding, otherwise it stays `Active`. |
-| `DisputeOpened` | `dispute_opened` | `escrow_id: u64` | `initiator: Address` | `open_dispute` — client or freelancer freezes an `Active` escrow; `Active` → `Disputed`. |
+| `DisputeOpened` | `dispute_opened` | `escrow_id: u64` | `initiator: Address`, `bond_amount: i128` | `open_dispute` — client or freelancer freezes an `Active` escrow; `Active` → `Disputed`. `bond_amount` is the refundable bond transferred into escrow (0 when bonds are disabled). |
+| `DisputeBondRefunded` | `dispute_bond_refunded` | `escrow_id: u64` | `initiator: Address`, `amount: i128` | `resolve` or `reclaim_after_dispute_timeout` — returns the stored dispute bond to its initiator as a separate transfer from the job settlement/refund. |
+| `DisputeBondForfeited` | `dispute_bond_forfeited` | `escrow_id: u64` | `recipient: Address`, `amount: i128` | `forfeit_dispute_bond` (admin only, while `Disputed`) — zeroes the bond and transfers it to `recipient` for a frivolous dispute. |
+| `DisputeBondUpdated` | `dispute_bond_updated` | `admin: Address` | `old_bond: i128`, `new_bond: i128` | `set_dispute_bond` — admin changes the refundable dispute bond in token base units. |
+| `DisputeLimitUpdated` | `dispute_limit_updated` | `admin: Address` | `old_limit: u32`, `new_limit: u32` | `set_max_active_disputes` — admin changes the per-address concurrent open-dispute limit (0 disables). |
 | `Resolved` | `resolved` | `escrow_id: u64` | `client_share: i128`, `freelancer_share: i128` | `resolve` (dispute contract only) — distributes funds between client and freelancer; `Disputed` → `Resolved`. |
 | `Refunded` | `refunded` | `escrow_id: u64` | `client: Address`, `amount: i128` | `refund_expired` (`Active` past expiry) or `reclaim_disputed` (`Disputed` past timelock) — returns unreleased balance to client; `Active`/`Disputed` → `Refunded`. `reclaim_milestone` emits `milestone_reclaimed` instead, and does not emit this event even when it closes the escrow. |
 | `DisputeContractProposed` | `dispute_contract_proposed` | `admin: Address` | `new_contract: Address`, `effective_at: u64` | `set_dispute_contract` — admin schedules a dispute-contract rotation with a timelock. |
@@ -54,9 +58,11 @@ of the state tables keeps a transaction hash.
 > the freelancer and is not clawed back. Do not accumulate it as a payment; the
 > indexer sets `Milestone.releasedAmount` to the milestone's full amount.
 >
-> `escrow.resolve` emits only `resolved`, and it sets every milestone's on-chain
-> `released_amount` to its full `amount`; the indexer writes the same full amount
-> to each milestone when it handles that event.
+> `escrow.resolve` emits `resolved` (plus `dispute_bond_refunded` when a bond
+> was recorded), and it sets every milestone's on-chain `released_amount` to its
+> full `amount`; the indexer writes the same full amount to each milestone when
+> it handles that event. Bond transfers are separate from job settlement shares:
+> `client_share + freelancer_share` still equals the remaining job funds.
 >
 > Dispute-contract rotation is a two-step, timelocked flow: `set_dispute_contract`
 > emits `dispute_contract_proposed`; after `effective_at`, `apply_dispute_contract`
@@ -67,7 +73,7 @@ of the state tables keeps a transaction hash.
 | Rust type | topic0 (`Symbol`) | topic1 (`#[topic]`) | data fields | Trigger / state transition |
 |-----------|-------------------|---------------------|-------------|----------------------------|
 | `Raised` | `raised` | `escrow_id: u64` | `dispute_id: u64`, `raised_by: Address` | `raise` — party raises a dispute against a `Disputed` escrow; creates dispute in `Open` state. |
-| `Approved` | `approved` | `dispute_id: u64` | `arbitrator: Address` | `arbitrate` — panel arbitrator records an approval vote for a proposed split (`Open` remains `Open` until threshold is met). |
+| `Approved` | `approved` | `dispute_id: u64` | `escrow_id: u64`, `arbitrator: Address`, `panel_version: u32`, `client_share: i128`, `freelancer_share: i128` | `approve` — panel arbitrator records an approval vote for a proposed split under the current `panel_version`; the indexer upserts it into `DisputeApproval`, deduplicated by `(dispute, panel_version, arbitrator)`. |
 | `DisputeResolved` | `dispute_resolved` | `escrow_id: u64` | `dispute_id: u64`, `client_share: i128`, `freelancer_share: i128` | `arbitrate` — final threshold approval met and `escrow.resolve` succeeds; `Open` → `Resolved`. |
 | `ThresholdUpdated` | `threshold_updated` | `admin: Address` | `old_threshold: u32`, `new_threshold: u32` | `set_threshold` — admin updates the panel approval threshold. |
 | `ArbitratorAdded` | `arbitrator_added` | `admin: Address` | `arbitrator: Address`, `panel_size: u32` | `add_arbitrator` — admin adds an arbitrator seat to the panel. |
@@ -80,6 +86,10 @@ of the state tables keeps a transaction hash.
 > `remove_arbitrator` change one seat at a time and emit the events above.
 > `remove_arbitrator` bumps the panel version (like `set_panel`); `add_arbitrator`
 > does not, so votes already cast stay valid when a seat is added.
+>
+> An `Approved` vote is only valid for the `panel_version` it was cast under:
+> `arbitrate` ignores votes from older versions, and the backend flags them
+> `validForActivePanel: false` in `GET /api/disputes/:id/approvals`.
 
 ## Reputation — `contracts/reputation`
 

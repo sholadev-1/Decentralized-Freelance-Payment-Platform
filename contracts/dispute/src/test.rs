@@ -6,8 +6,8 @@
 #![cfg(test)]
 
 use crate::{
-    ArbitratorAdded, ArbitratorRemoved, DisputeContract, DisputeContractClient, DisputeError,
-    DisputeStatus, ThresholdUpdated,
+    Approved, ArbitratorAdded, ArbitratorRemoved, DisputeContract, DisputeContractClient,
+    DisputeError, DisputeStatus, ThresholdUpdated,
 };
 use escrow::{EscrowContract, EscrowContractClient, Milestone};
 use soroban_sdk::{
@@ -810,6 +810,90 @@ fn staged_panel_changes_before_init_are_rejected() {
         client.try_remove_arbitrator(&who),
         Err(Ok(DisputeError::NotInitialized))
     ));
+}
+
+#[test]
+fn panel_version_tracks_set_panel_and_removal() {
+    let f = setup_panel(2, 1);
+    // The panel configured in `init` is version 0; replacements bump it.
+    assert_eq!(f.dispute_client().panel_version(), 0);
+
+    let mut new_panel = Vec::new(&f.env);
+    new_panel.push_back(Address::generate(&f.env));
+    f.dispute_client().set_panel(&new_panel, &1);
+    assert_eq!(f.dispute_client().panel_version(), 1);
+
+    let extra = Address::generate(&f.env);
+    f.dispute_client().add_arbitrator(&extra);
+    // Adding a member leaves existing votes valid, so it does not rotate.
+    assert_eq!(f.dispute_client().panel_version(), 1);
+
+    f.dispute_client().remove_arbitrator(&extra);
+    assert_eq!(f.dispute_client().panel_version(), 2);
+}
+
+#[test]
+fn panel_version_before_init_is_rejected() {
+    let env = Env::default();
+    let dispute = env.register(DisputeContract, ());
+    let res = DisputeContractClient::new(&env, &dispute).try_panel_version();
+    assert!(matches!(res, Err(Ok(DisputeError::NotInitialized))));
+}
+
+#[test]
+fn approved_event_carries_escrow_panel_version_and_shares() {
+    let f = setup_panel(2, 1);
+    let (escrow_id, dispute_id) = f.raised();
+    let arbitrator = f.arbitrator();
+    f.dispute_client()
+        .approve(&dispute_id, &arbitrator, &400, &600);
+
+    let expected = Approved {
+        dispute_id,
+        escrow_id,
+        arbitrator,
+        panel_version: 0,
+        client_share: 400,
+        freelancer_share: 600,
+    }
+    .to_xdr(&f.env, &f.dispute);
+    assert!(f.env.events().all().events().contains(&expected));
+}
+
+#[test]
+fn approval_after_panel_rotation_uses_new_panel_version() {
+    let f = setup_panel(2, 1);
+    let (escrow_id, dispute_id) = f.raised();
+    let old_arbitrator = f.arbitrator();
+    let new_arbitrator = Address::generate(&f.env);
+    f.dispute_client()
+        .approve(&dispute_id, &old_arbitrator, &400, &600);
+
+    let mut new_panel = Vec::new(&f.env);
+    new_panel.push_back(new_arbitrator.clone());
+    f.dispute_client().set_panel(&new_panel, &1);
+
+    // The vote from panel v1 no longer counts toward the threshold.
+    let res = f.dispute_client().try_arbitrate(&dispute_id, &400, &600);
+    assert!(matches!(res, Err(Ok(DisputeError::InsufficientApprovals))));
+
+    f.dispute_client()
+        .approve(&dispute_id, &new_arbitrator, &400, &600);
+    let expected = Approved {
+        dispute_id,
+        escrow_id,
+        arbitrator: new_arbitrator,
+        panel_version: 1,
+        client_share: 400,
+        freelancer_share: 600,
+    }
+    .to_xdr(&f.env, &f.dispute);
+    assert!(f.env.events().all().events().contains(&expected));
+    f.dispute_client().arbitrate(&dispute_id, &400, &600);
+    assert_eq!(
+        f.escrow_client().get(&escrow_id).status,
+        escrow::EscrowStatus::Completed
+    );
 }
 
 // ---------------------------------------------------------------------------

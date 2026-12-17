@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- Prisma mocks and response bodies in this test are intentionally loosely typed */
 /**
  * disputeEvidence.test.ts
  *
@@ -16,20 +17,45 @@ import type { Server } from "node:http";
 import { Keypair } from "@stellar/stellar-sdk";
 import { SignJWT } from "jose";
 import { config } from "../config";
-import { evidenceSchema, MAX_EVIDENCE_FILE_BYTES } from "../routes/disputes";
+import {
+  evidenceSchema,
+  EVIDENCE_LIMITS,
+  MAX_EVIDENCE_FILE_BYTES,
+  MAX_EVIDENCE_ITEMS_PER_DISPUTE,
+  MAX_EVIDENCE_TOTAL_BYTES,
+} from "../routes/disputes";
 
 const CLIENT = Keypair.random().publicKey();
 const FREELANCER = Keypair.random().publicKey();
 const STRANGER = Keypair.random().publicKey();
 const ARBITRATOR = Keypair.random().publicKey();
 
-const db = vi.hoisted(() => ({
-  dispute: { findUnique: vi.fn() },
-  disputeEvidence: { create: vi.fn(), findMany: vi.fn() },
-  user: { findUnique: vi.fn() },
-}));
+const db = vi.hoisted(() => {
+  const dbMock: Record<string, any> = {
+    dispute: { findUnique: vi.fn(), findFirst: vi.fn() },
+    disputeApproval: { findMany: vi.fn() },
+    disputeEvidence: {
+      create: vi.fn(),
+      findMany: vi.fn(),
+      findFirst: vi.fn(),
+      count: vi.fn(),
+      aggregate: vi.fn(),
+    },
+    user: { findUnique: vi.fn() },
+    $executeRaw: vi.fn(),
+  };
+  dbMock.$transaction = vi.fn(async (cb: (tx: typeof dbMock) => unknown) => cb(dbMock));
+  return dbMock;
+});
 
 vi.mock("../db", () => ({ prisma: db }));
+
+const disputeConfig = vi.hoisted(() => ({
+  fetchDisputeConsensusConfig: vi.fn(),
+  fetchDisputeEconomics: vi.fn(),
+}));
+
+vi.mock("../lib/disputeConfig", () => disputeConfig);
 
 let baseUrl: string;
 let server: Server;
@@ -39,7 +65,7 @@ beforeAll(async () => {
   const { errorHandler } = await import("../middleware/errorHandler");
 
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: "10mb" }));
   app.use("/api/disputes", disputesRouter);
   app.use(errorHandler);
 
@@ -59,9 +85,23 @@ afterAll(async () => {
 
 beforeEach(() => {
   db.dispute.findUnique.mockReset();
+  db.dispute.findFirst.mockReset();
+  db.disputeApproval.findMany.mockReset();
   db.disputeEvidence.create.mockReset();
   db.disputeEvidence.findMany.mockReset();
+  db.disputeEvidence.findFirst.mockReset();
+  db.disputeEvidence.count.mockReset();
+  db.disputeEvidence.aggregate.mockReset();
+  db.$executeRaw.mockReset();
+  db.$executeRaw.mockResolvedValue(0);
+  db.$transaction.mockReset();
+  db.$transaction.mockImplementation(async (cb: (tx: typeof db) => unknown) => cb(db));
   db.user.findUnique.mockReset();
+  disputeConfig.fetchDisputeConsensusConfig.mockReset();
+  disputeConfig.fetchDisputeEconomics.mockReset();
+  db.disputeEvidence.count.mockResolvedValue(0);
+  db.disputeEvidence.aggregate.mockResolvedValue({ _sum: { fileSize: 0 } });
+  db.disputeApproval.findMany.mockResolvedValue([]);
   // `requireAuth` asks for the session; the evidence writer asks for the user's
   // id. Distinguish the two by the `select` shape.
   db.user.findUnique.mockImplementation(
@@ -133,6 +173,7 @@ function evidenceRow(overrides: Record<string, unknown> = {}) {
     fileUrl: null,
     fileSize: null,
     fileType: null,
+    checksum: null,
     createdAt: "2026-01-02T00:00:00.000Z",
     author: { stellarAddress: CLIENT, displayName: null },
     ...overrides,
@@ -262,6 +303,9 @@ describe("POST /api/disputes/:id/evidence", () => {
     });
 
     expect(res.status).toBe(201);
+    expect(res.body.evidence.note).toBe("Here is the scope document");
+    expect(res.body.usage).toEqual({ items: 1, totalBytes: 0 });
+    expect(res.body.limits).toEqual(EVIDENCE_LIMITS);
     expect(db.disputeEvidence.create).toHaveBeenCalledWith({
       data: {
         disputeId: "dispute_1",
@@ -271,15 +315,27 @@ describe("POST /api/disputes/:id/evidence", () => {
         fileUrl: null,
         fileSize: null,
         fileType: null,
+        checksum: null,
       },
       include: { author: { select: { stellarAddress: true, displayName: true } } },
+    });
+    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(db.disputeEvidence.count).toHaveBeenCalledWith({
+      where: { disputeId: "dispute_1" },
     });
   });
 
   it("lets the freelancer attach a file", async () => {
     db.dispute.findUnique.mockResolvedValue(dispute());
     db.disputeEvidence.create.mockResolvedValue(
-      evidenceRow({ note: null, fileName: "handoff.zip", author: { stellarAddress: FREELANCER } }),
+      evidenceRow({
+        note: null,
+        fileName: "handoff.zip",
+        fileUrl: "https://example.com/handoff.zip",
+        fileSize: 2048,
+        fileType: "application/zip",
+        author: { stellarAddress: FREELANCER },
+      }),
     );
 
     const res = await request("POST", "/dispute_1/evidence", FREELANCER, {
@@ -290,6 +346,7 @@ describe("POST /api/disputes/:id/evidence", () => {
     });
 
     expect(res.status).toBe(201);
+    expect(res.body.evidence.fileUrl).toBe("https://example.com/handoff.zip");
     expect(db.disputeEvidence.create.mock.calls[0][0].data).toMatchObject({
       authorId: `user_${FREELANCER}`,
       note: null,
@@ -297,7 +354,9 @@ describe("POST /api/disputes/:id/evidence", () => {
       fileUrl: "https://example.com/handoff.zip",
       fileSize: 2048,
       fileType: "application/zip",
+      checksum: null,
     });
+    expect(res.body.usage).toEqual({ items: 1, totalBytes: 2048 });
   });
 
   it("rejects a submission with neither a note nor an attachment", async () => {
@@ -327,12 +386,16 @@ describe("GET /api/disputes/:id/evidence", () => {
     const res = await request("GET", "/dispute_1/evidence", CLIENT);
 
     expect(res.status).toBe(200);
-    expect(res.body).toHaveLength(1);
-    expect(res.body[0].note).toBe("Here is the scope document");
+    expect(res.body.evidence).toHaveLength(1);
+    expect(res.body.evidence[0].note).toBe("Here is the scope document");
+    expect(res.body.pageInfo).toEqual({ limit: 20, hasMore: false, nextCursor: null });
+    expect(res.body.limits).toEqual(EVIDENCE_LIMITS);
+    expect(res.body.usage).toEqual({ items: 0, totalBytes: 0 });
     expect(db.disputeEvidence.findMany).toHaveBeenCalledWith({
       where: { disputeId: "dispute_1" },
       include: { author: { select: { stellarAddress: true, displayName: true } } },
-      orderBy: { createdAt: "asc" },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: 21,
     });
   });
 
@@ -344,7 +407,7 @@ describe("GET /api/disputes/:id/evidence", () => {
     const res = await request("GET", "/dispute_1/evidence", ARBITRATOR);
 
     expect(res.status).toBe(200);
-    expect(res.body[0].author.stellarAddress).toBe(CLIENT);
+    expect(res.body.evidence[0].author.stellarAddress).toBe(CLIENT);
   });
 
   it("fails closed when no arbitrator is configured", async () => {
@@ -363,5 +426,316 @@ describe("GET /api/disputes/:id/evidence", () => {
 
     expect(res.status).toBe(404);
     expect(db.disputeEvidence.findMany).not.toHaveBeenCalled();
+  });
+});
+describe("evidence quotas (#517)", () => {
+  it("rejects a 31st item with a typed 409 inside the transaction", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+    db.disputeEvidence.count.mockResolvedValue(MAX_EVIDENCE_ITEMS_PER_DISPUTE);
+
+    const res = await request("POST", "/dispute_1/evidence", CLIENT, { note: "one too many" });
+
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe("EVIDENCE_COUNT_LIMIT");
+    expect(res.body.error.details?.[0]?.field).toBe("items");
+    expect(db.disputeEvidence.create).not.toHaveBeenCalled();
+    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects an upload that would exceed the aggregate byte quota", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+    db.disputeEvidence.aggregate.mockResolvedValue({
+      _sum: { fileSize: MAX_EVIDENCE_TOTAL_BYTES - 10 },
+    });
+
+    const res = await request("POST", "/dispute_1/evidence", FREELANCER, {
+      fileName: "handoff.zip",
+      fileUrl: "https://example.com/handoff.zip",
+      fileSize: 20,
+    });
+
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe("EVIDENCE_BYTES_LIMIT");
+    expect(res.body.error.details?.[0]?.field).toBe("totalBytes");
+    expect(db.disputeEvidence.create).not.toHaveBeenCalled();
+  });
+
+  it("allows an upload that exactly fills the remaining aggregate quota", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+    db.disputeEvidence.aggregate.mockResolvedValue({
+      _sum: { fileSize: MAX_EVIDENCE_TOTAL_BYTES - 20 },
+    });
+    db.disputeEvidence.create.mockResolvedValue(
+      evidenceRow({ fileSize: 20, fileName: "fill.bin", fileUrl: "https://example.com/fill.bin" }),
+    );
+
+    const res = await request("POST", "/dispute_1/evidence", FREELANCER, {
+      fileName: "fill.bin",
+      fileUrl: "https://example.com/fill.bin",
+      fileSize: 20,
+    });
+
+    expect(res.status).toBe(201);
+    expect(res.body.usage).toEqual({
+      items: 1,
+      totalBytes: MAX_EVIDENCE_TOTAL_BYTES,
+    });
+  });
+
+  it("rejects an inline attachment larger than the per-item byte limit with 413", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+    const oversized = Buffer.alloc(MAX_EVIDENCE_FILE_BYTES + 1000, 1).toString("base64");
+
+    const res = await request("POST", "/dispute_1/evidence", CLIENT, {
+      fileName: "huge.bin",
+      fileUrl: `data:application/octet-stream;base64,${oversized}`,
+    });
+
+    expect(res.status).toBe(413);
+    expect(res.body.error.code).toBe("EVIDENCE_ITEM_TOO_LARGE");
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.disputeEvidence.create).not.toHaveBeenCalled();
+  });
+
+  it("acquires the advisory lock before checking quotas for concurrent uploads", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+    db.disputeEvidence.create.mockResolvedValue(evidenceRow());
+
+    const [first, second] = await Promise.all([
+      request("POST", "/dispute_1/evidence", CLIENT, { note: "first" }),
+      request("POST", "/dispute_1/evidence", CLIENT, { note: "second" }),
+    ]);
+
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(201);
+    expect(db.$transaction).toHaveBeenCalledTimes(2);
+    expect(db.$executeRaw).toHaveBeenCalledTimes(2);
+    const lockCall = db.$executeRaw.mock.invocationCallOrder[0];
+    const countCall = db.disputeEvidence.count.mock.invocationCallOrder[0];
+    const createCall = db.disputeEvidence.create.mock.invocationCallOrder[0];
+    expect(lockCall).toBeLessThan(countCall);
+    expect(countCall).toBeLessThan(createCall);
+  });
+});
+
+describe("evidence pagination and bounded metadata (#517)", () => {
+  function rowAt(id: string, createdAt: string, overrides: Record<string, unknown> = {}) {
+    return evidenceRow({ id, createdAt, ...overrides });
+  }
+
+  it("returns a cursor page and strips inline data URLs from metadata", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+    db.disputeEvidence.findMany.mockResolvedValue([
+      rowAt("evidence_1", "2026-01-02T00:00:00.000Z", {
+        fileName: "secret.txt",
+        fileUrl: "data:text/plain;base64,aGVsbG8=",
+        fileSize: 5,
+        checksum: "abc123",
+      }),
+      rowAt("evidence_2", "2026-01-03T00:00:00.000Z"),
+      rowAt("evidence_3", "2026-01-04T00:00:00.000Z"),
+    ]);
+    db.disputeEvidence.count.mockResolvedValue(3);
+    db.disputeEvidence.aggregate.mockResolvedValue({ _sum: { fileSize: 5 } });
+
+    const res = await request("GET", "/dispute_1/evidence?limit=2", CLIENT);
+
+    expect(res.status).toBe(200);
+    expect(res.body.evidence).toHaveLength(2);
+    expect(res.body.evidence[0]).toMatchObject({
+      id: "evidence_1",
+      fileUrl: null,
+      hasInlineContent: true,
+      checksum: "abc123",
+      contentUrl: "/api/disputes/dispute_1/evidence/evidence_1/content",
+    });
+    expect(JSON.stringify(res.body)).not.toContain("data:text/plain");
+    expect(res.body.pageInfo.hasMore).toBe(true);
+    expect(res.body.pageInfo.limit).toBe(2);
+    expect(typeof res.body.pageInfo.nextCursor).toBe("string");
+    expect(res.body.usage).toEqual({ items: 3, totalBytes: 5 });
+    expect(db.disputeEvidence.findMany).toHaveBeenCalledWith({
+      where: { disputeId: "dispute_1" },
+      include: { author: { select: { stellarAddress: true, displayName: true } } },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: 3,
+    });
+  });
+
+  it("passes the cursor to Prisma with skip 1 and returns the final page", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+    db.disputeEvidence.findMany.mockResolvedValueOnce([
+      rowAt("evidence_1", "2026-01-02T00:00:00.000Z"),
+      rowAt("evidence_2", "2026-01-03T00:00:00.000Z"),
+    ]);
+    const first = await request("GET", "/dispute_1/evidence?limit=1", CLIENT);
+    const cursor = first.body.pageInfo.nextCursor as string;
+    expect(cursor).toBeTruthy();
+
+    db.disputeEvidence.findMany.mockResolvedValueOnce([
+      rowAt("evidence_2", "2026-01-03T00:00:00.000Z"),
+    ]);
+    const second = await request(
+      "GET",
+      `/dispute_1/evidence?limit=1&cursor=${encodeURIComponent(cursor)}`,
+      CLIENT,
+    );
+
+    expect(second.status).toBe(200);
+    expect(second.body.evidence).toHaveLength(1);
+    expect(second.body.pageInfo).toEqual({ limit: 1, hasMore: false, nextCursor: null });
+    expect(db.disputeEvidence.findMany).toHaveBeenLastCalledWith({
+      where: { disputeId: "dispute_1" },
+      include: { author: { select: { stellarAddress: true, displayName: true } } },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: 2,
+      cursor: { id: "evidence_1" },
+      skip: 1,
+    });
+  });
+
+  it("rejects invalid cursors and out-of-range page sizes", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+
+    const badCursor = await request("GET", "/dispute_1/evidence?cursor=not-a-cursor", CLIENT);
+    expect(badCursor.status).toBe(400);
+    expect(badCursor.body.error.code).toBe("INVALID_CURSOR");
+
+    const badLimit = await request("GET", "/dispute_1/evidence?limit=500", CLIENT);
+    expect(badLimit.status).toBe(400);
+    expect(badLimit.body.error.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("serves inline attachment bytes only through the authorized content endpoint", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+    db.disputeEvidence.findFirst.mockResolvedValue({
+      id: "evidence_1",
+      fileName: "proof.txt",
+      fileType: "text/plain",
+      fileUrl: "data:text/plain;base64,aGVsbG8=",
+    });
+
+    const res = await fetch(`${baseUrl}/api/disputes/dispute_1/evidence/evidence_1/content`, {
+      headers: { Authorization: `Bearer ${await tokenFor(CLIENT)}` },
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/plain");
+    expect(await res.text()).toBe("hello");
+    expect(db.disputeEvidence.findFirst).toHaveBeenCalledWith({
+      where: { id: "evidence_1", disputeId: "dispute_1" },
+      select: { id: true, fileUrl: true, fileType: true, fileName: true },
+    });
+  });
+
+  it("404s content for a non-inline attachment", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+    db.disputeEvidence.findFirst.mockResolvedValue({
+      id: "evidence_1",
+      fileName: "proof.txt",
+      fileType: "text/plain",
+      fileUrl: "https://example.com/proof.txt",
+    });
+
+    const res = await request("GET", "/dispute_1/evidence/evidence_1/content", CLIENT);
+
+    expect(res.status).toBe(404);
+  });
+});
+
+describe("dispute approvals and economics (#519, #520)", () => {
+  it("returns persisted approvals with active-panel validity", async () => {
+    db.dispute.findFirst.mockResolvedValue({ id: "dispute_1", onChainId: 3n });
+    disputeConfig.fetchDisputeConsensusConfig.mockResolvedValue({
+      panelVersion: 2,
+      threshold: 2,
+      panel: ["GARB1", "GARB2", "GARB3"],
+    });
+    db.disputeApproval.findMany.mockResolvedValue([
+      {
+        id: "approval_2",
+        panelVersion: 2,
+        arbitrator: "GARB2",
+        clientShare: { toString: () => "60" },
+        freelancerShare: { toString: () => "40" },
+        txHash: "TX2",
+        ledger: 42n,
+        eventId: "event_2",
+        approvedAt: new Date("2026-01-03T00:00:00.000Z"),
+      },
+      {
+        id: "approval_1",
+        panelVersion: 1,
+        arbitrator: "GARB1",
+        clientShare: { toString: () => "50" },
+        freelancerShare: { toString: () => "50" },
+        txHash: null,
+        ledger: 40n,
+        eventId: "event_1",
+        approvedAt: new Date("2026-01-02T00:00:00.000Z"),
+      },
+    ]);
+
+    const res = await fetch(`${baseUrl}/api/disputes/dispute_1/approvals`);
+    const body = (await res.json()) as any;
+
+    expect(res.status).toBe(200);
+    expect(body).toMatchObject({
+      disputeId: "dispute_1",
+      onChainId: "3",
+      panelVersion: 2,
+      threshold: 2,
+      panel: ["GARB1", "GARB2", "GARB3"],
+    });
+    expect(body.approvals).toHaveLength(2);
+    expect(body.approvals[0]).toMatchObject({
+      id: "approval_2",
+      panelVersion: 2,
+      clientShare: "60",
+      freelancerShare: "40",
+      ledger: 42,
+      validForActivePanel: true,
+    });
+    expect(body.approvals[1]).toMatchObject({
+      id: "approval_1",
+      panelVersion: 1,
+      validForActivePanel: false,
+    });
+  });
+
+  it("fails closed with 502 when panel consensus cannot be read", async () => {
+    db.dispute.findFirst.mockResolvedValue({ id: "dispute_1", onChainId: 3n });
+    disputeConfig.fetchDisputeConsensusConfig.mockRejectedValue(new Error("rpc down"));
+
+    const res = await request("GET", "/dispute_1/approvals", CLIENT);
+
+    expect(res.status).toBe(502);
+    expect(res.body.error.code).toBe("PANEL_READ_FAILED");
+    expect(db.disputeApproval.findMany).not.toHaveBeenCalled();
+  });
+
+  it("404s approvals for a dispute without an on-chain id", async () => {
+    db.dispute.findFirst.mockResolvedValue(null);
+    const res = await request("GET", "/dispute_missing/approvals", CLIENT);
+    expect(res.status).toBe(404);
+  });
+
+  it("returns configured dispute economics and fails closed on RPC error", async () => {
+    disputeConfig.fetchDisputeEconomics.mockResolvedValue({
+      bondAmount: "500",
+      maxActiveDisputesPerAddress: 3,
+    });
+    const ok = await fetch(`${baseUrl}/api/disputes/economics`);
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({
+      bondAmount: "500",
+      maxActiveDisputesPerAddress: 3,
+      asset: "base units of the job escrow token",
+    });
+
+    disputeConfig.fetchDisputeEconomics.mockRejectedValue(new Error("rpc down"));
+    const failed = await fetch(`${baseUrl}/api/disputes/economics`);
+    expect(failed.status).toBe(502);
+    expect(((await failed.json()) as any).error.code).toBe("ESCROW_ECONOMICS_READ_FAILED");
   });
 });

@@ -40,17 +40,17 @@ describe("friendlyContractError", () => {
   });
 
   it("covers every EscrowError discriminant", () => {
-    // contracts/interface/src/lib.rs declares 1..=22 (22 = InvalidDisputeContract);
+    // contracts/interface/src/lib.rs declares 1..=26 (26 = NoDisputeBond);
     // a gap would leave an avoidable raw host error in a 400 body.
-    for (let code = 1; code <= 22; code++) {
+    for (let code = 1; code <= 26; code++) {
       expect(ESCROW_ERROR_MESSAGES[code]).toBeTruthy();
       expect(parseContractErrorCode(`Error(Contract, #${code})`)).toBe(code);
     }
   });
 
   it("covers every DisputeError discriminant", () => {
-    // contracts/dispute/src/lib.rs declares 1..=14.
-    for (let code = 1; code <= 14; code++) {
+    // contracts/dispute/src/lib.rs declares 1..=16.
+    for (let code = 1; code <= 16; code++) {
       expect(DISPUTE_ERROR_MESSAGES[code]).toBeTruthy();
     }
   });

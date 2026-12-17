@@ -124,7 +124,14 @@ pub struct Raised {
 pub struct Approved {
     #[topic]
     pub dispute_id: u64,
+    /// Escrow the dispute belongs to, so the vote can be attached to job history.
+    pub escrow_id: u64,
     pub arbitrator: Address,
+    /// Panel version the vote was cast under; older versions become invalid
+    /// after a panel rotation.
+    pub panel_version: u32,
+    pub client_share: i128,
+    pub freelancer_share: i128,
 }
 
 #[contractevent]
@@ -585,7 +592,11 @@ impl DisputeContract {
 
         Approved {
             dispute_id,
+            escrow_id: dispute.escrow_id,
             arbitrator,
+            panel_version,
+            client_share,
+            freelancer_share,
         }
         .publish(&env);
         Ok(())
@@ -697,6 +708,20 @@ impl DisputeContract {
             .instance()
             .get(&DataKey::Threshold)
             .ok_or(DisputeError::NotInitialized)
+    }
+
+    /// Read the current panel version (view). Incremented by `set_panel` and
+    /// `remove_arbitrator`; approvals are scoped to the version they were cast
+    /// under, so clients use this to tell active votes from stale ones.
+    pub fn panel_version(env: Env) -> Result<u32, DisputeError> {
+        if !env.storage().instance().has(&DataKey::Arbitrators) {
+            return Err(DisputeError::NotInitialized);
+        }
+        Ok(env
+            .storage()
+            .instance()
+            .get(&DataKey::PanelVersion)
+            .unwrap_or(0))
     }
 
     // -----------------------------------------------------------------------

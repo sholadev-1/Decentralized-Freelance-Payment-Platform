@@ -173,7 +173,9 @@ export interface CursorStore {
 export interface IndexerStore {
   job: Pick<PrismaClient["job"], "findUnique" | "update" | "updateMany">;
   milestone: Pick<PrismaClient["milestone"], "update" | "updateMany">;
-  dispute: Pick<PrismaClient["dispute"], "updateMany" | "upsert">;
+  dispute: Pick<PrismaClient["dispute"], "updateMany" | "upsert" | "findUnique">;
+  /** Persisted arbitrator approvals (#519); optional so old test stores still work. */
+  disputeApproval?: Pick<PrismaClient["disputeApproval"], "upsert">;
   /** Rating slice, shaped like `RatedStores` so `applyRatedEvent` accepts it. */
   user: RatedStores["user"];
   rating: RatedStores["rating"];
@@ -702,11 +704,14 @@ export async function dispatchEvent(
     case "raised":
       await handleRaised(store as unknown as DisputeLifecycleStores, data);
       break;
+    case "approved":
+      await handleApproved(store as unknown as ApprovalStores, data, event);
+      break;
     case "rated":
       await handleRated(escrowId, data, store);
       break;
     default:
-      // milestones_updated / approved / dispute_contract_updated do not
+      // milestones_updated / dispute_contract_updated do not
       // change indexed job state — dispute_contract_updated is an admin
       // contract-config rotation (audited on-chain via getEvents), and no
       // Job row is affected by it.
@@ -756,6 +761,8 @@ const EVENT_AMOUNT_FIELDS: Record<string, string[]> = {
   refunded: ["amount"],
   // The two shares are what the ruling actually distributed.
   resolved: ["client_share", "freelancer_share"],
+  // An approval records the split the arbitrator backed.
+  approved: ["client_share", "freelancer_share"],
 };
 
 /** A new `ChainEvent` row: how an indexed event is stored for a history view. */
@@ -783,8 +790,8 @@ function eventAmount(name: string, data: Record<string, unknown>): string | null
 
 /**
  * Turn an event into the row a history view reads, or `null` when it cannot be
- * one: an event is only history if it belongs to an escrow (`approved` carries no
- * escrow id) and has a value we would store.
+ * one: an event is only history if it belongs to an escrow and has a value we
+ * would store.
  *
  * Pure, so the amount extraction and the fallbacks are unit-testable without a
  * database (see `__tests__/indexer.test.ts`).
@@ -1352,6 +1359,103 @@ export async function handleRaised(
         raisedByAddress: String(data.raised_by ?? ""),
         status: "RAISED",
       },
+  });
+}
+
+
+/**
+ * The slice of prisma `handleApproved` writes through (#519).
+ */
+export interface ApprovalStores {
+  dispute: {
+    findUnique(args: {
+      where: { onChainId: bigint };
+      select?: { id: true };
+    }): Promise<{ id: string } | null>;
+  };
+  disputeApproval?: {
+    upsert(args: {
+      where: {
+        disputeId_panelVersion_arbitrator: {
+          disputeId: string;
+          panelVersion: number;
+          arbitrator: string;
+        };
+      };
+      create: Record<string, unknown>;
+      update: Record<string, unknown>;
+    }): Promise<unknown>;
+  };
+}
+
+/**
+ * Persist an on-chain `approved` event (#519).
+ *
+ * Keyed uniquely by `(dispute, panelVersion, arbitrator)` so replaying the same
+ * event (or a later vote change within one panel version) is idempotent, while
+ * a panel rotation produces a new `panelVersion` and retains both records.
+ */
+export async function handleApproved(
+  db: ApprovalStores,
+  data: Record<string, unknown>,
+  event?: ContractEventLike,
+): Promise<void> {
+  const disputeId = asBigInt(data.dispute_id);
+  const panelVersion = asNumber(data.panel_version);
+  const arbitrator = asAddress(data.arbitrator);
+  const clientShare = asBigInt(data.client_share);
+  const freelancerShare = asBigInt(data.freelancer_share);
+  if (
+    disputeId === null ||
+    panelVersion === null ||
+    arbitrator === null ||
+    clientShare === null ||
+    freelancerShare === null
+  ) {
+    return;
+  }
+  if (!db.disputeApproval) return;
+
+  const dispute = await db.dispute.findUnique({
+    where: { onChainId: disputeId },
+    select: { id: true },
+  });
+  if (!dispute) {
+    throw new Error(
+      `unlinked dispute: no dispute found for on-chain id ${disputeId} (approved event)`,
+    );
+  }
+
+  const ledger = event?.ledger ?? 0;
+  const closedAt = event?.ledgerClosedAt ? new Date(event.ledgerClosedAt) : null;
+  const approvedAt =
+    closedAt && !Number.isNaN(closedAt.getTime()) ? closedAt : new Date();
+  const eventId =
+    event?.id ?? `${ledger}-approved-${disputeId}-${panelVersion}-${arbitrator}`;
+  const common = {
+    clientShare: clientShare.toString(),
+    freelancerShare: freelancerShare.toString(),
+    eventId,
+    txHash: event?.txHash ?? null,
+    ledger: BigInt(ledger),
+    approvedAt,
+  };
+
+  await db.disputeApproval.upsert({
+    where: {
+      disputeId_panelVersion_arbitrator: {
+        disputeId: dispute.id,
+        panelVersion,
+        arbitrator,
+      },
+    },
+    create: {
+      disputeId: dispute.id,
+      panelVersion,
+      arbitrator,
+      ...common,
+    },
+    update: common,
   });
 }
 

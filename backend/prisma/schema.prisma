@@ -181,6 +181,8 @@ model Dispute {
 
   /// Notes and attachments each party submitted before arbitration (#78).
   evidence         DisputeEvidence[]
+  /// Indexed on-chain arbitrator approvals for this dispute (#519).
+  approvals        DisputeApproval[]
 
   // No @@index([jobId]): GET /api/jobs/:id `include: { disputes: true }` and the
   // indexer's `dispute.updateMany({ where: { job: { escrowId } } })` both read by
@@ -228,10 +230,40 @@ model DisputeEvidence {
   fileUrl   String?
   fileSize  Int?
   fileType  String?
+  /// SHA-256 of inline attachment bytes (not of the data URL wrapper).
+  checksum  String?
   createdAt DateTime @default(now())
 
-  // Reads are "this dispute's evidence, oldest first".
-  @@index([disputeId, createdAt])
+  // Reads are "this dispute's evidence, oldest first", cursor-paginated on
+  // (createdAt, id).
+  @@index([disputeId, createdAt, id])
+}
+
+// ---------------------------------------------------------------------------
+// DisputeApproval — indexed arbitrator votes (#519)
+//
+// Each `approved` event emitted by the dispute contract is persisted here so
+// the API and UI can show real voting progress and an audit trail instead of
+// hardcoding counts. Unique per (dispute, panel version, arbitrator): a vote
+// changed within the same panel version updates the row, while a panel rotation
+// creates a new version and therefore fresh, independently auditable votes.
+// ---------------------------------------------------------------------------
+model DisputeApproval {
+  id              String   @id @default(cuid())
+  disputeId       String
+  dispute         Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  panelVersion    Int
+  arbitrator      String
+  clientShare     Decimal  @db.Decimal(36, 18)
+  freelancerShare Decimal  @db.Decimal(36, 18)
+  eventId         String   @unique
+  txHash          String?
+  ledger          BigInt
+  approvedAt      DateTime
+  createdAt       DateTime @default(now())
+
+  @@unique([disputeId, panelVersion, arbitrator])
+  @@index([disputeId, panelVersion])
 }
 
 // ---------------------------------------------------------------------------

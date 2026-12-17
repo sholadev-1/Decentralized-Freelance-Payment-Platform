@@ -55,23 +55,28 @@ import { assetForContractId, formatAmount, fromBaseUnits, toBaseUnits } from "..
 import {
   asReadError,
   describeReadFailure,
-  type ContractReadError,
+  ContractReadError,
 } from "../lib/errors";
 import {
   authenticate,
   createDispute,
+  fetchDisputeApprovals,
+  fetchDisputeEconomics,
   fetchJobByEscrow,
   fetchJob,
   linkDisputeId,
   submitRating as recordRating,
   uploadJobMilestoneDeliverable,
   type DeliverableApi,
+  type DisputeApprovalsApi,
+  type DisputeEconomicsApi,
   type JobApi,
 } from "../lib/api";
 import { formatDeadline, formatRemaining, secondsUntil } from "../lib/time";
 import { parseEscrowId } from "../lib/escrowId";
 
 const POLL_MS = 5_000;
+const MAX_POLL_MS = 60_000;
 
 /** `ReputationError::AlreadyRated` (contracts/reputation/src/lib.rs). */
 const ALREADY_RATED = 5;
@@ -113,6 +118,7 @@ export default function JobDetail() {
     getDisputeDeadline,
     getArbitrators,
     getDisputeThreshold,
+    getPanelVersion,
     getDisputeRecord,
     isPending,
     hasPendingWrite,
@@ -133,8 +139,19 @@ export default function JobDetail() {
   // Dispute timelock: the deadline read from the contract (unix seconds) plus a
   // 1s clock so the remaining time ticks without re-reading the chain each tick.
   const [disputeDeadline, setDisputeDeadline] = useState<bigint | null>(null);
-  const [panelArbitrators, setPanelArbitrators] = useState<string[]>([]);
-  const [disputeThreshold, setDisputeThreshold] = useState<number>(1);
+  // Null means "not successfully read yet" — never fabricated defaults (#518).
+  const [panelArbitrators, setPanelArbitrators] = useState<string[] | null>(null);
+  const [disputeThreshold, setDisputeThreshold] = useState<number | null>(null);
+  const [panelVersion, setPanelVersion] = useState<number | null>(null);
+  const [panelLoading, setPanelLoading] = useState(false);
+  const [panelError, setPanelError] = useState<string | null>(null);
+  const [approvalsData, setApprovalsData] = useState<DisputeApprovalsApi | null>(null);
+  const [approvalsLoading, setApprovalsLoading] = useState(false);
+  const [approvalsError, setApprovalsError] = useState<string | null>(null);
+  const [approvalsReloadKey, setApprovalsReloadKey] = useState(0);
+  const [economics, setEconomics] = useState<DisputeEconomicsApi | null>(null);
+  const [economicsError, setEconomicsError] = useState<string | null>(null);
+  const [economicsReloadKey, setEconomicsReloadKey] = useState(0);
   const [disputeRecord, setDisputeRecord] = useState<DisputeContractData | null>(null);
   const [splitClientPercent, setSplitClientPercent] = useState<number>(50);
   const [splitSuccessNote, setSplitSuccessNote] = useState<string | null>(null);
@@ -197,14 +214,15 @@ export default function JobDetail() {
     }
   }, []);
 
-  const refresh = useCallback(async () => {
-    if (escrowId === null) return;
+  const refresh = useCallback(async (): Promise<boolean> => {
+    if (escrowId === null) return true;
     // Don't let a background poll clobber state with a read that raced a write.
-    if (hasPendingWrite()) return;
+    if (hasPendingWrite()) return true;
     try {
       const data = await getEscrow(escrowId);
       setEscrow(data);
       setReadFailure(null);
+      let ok = true;
       // The deadline is immutable once set, but re-reading it on the poll keeps
       // the action available even if the first read raced the dispute opening.
       if (data.status === "Disputed") {
@@ -214,38 +232,47 @@ export default function JobDetail() {
           // Leave the last known deadline: a failed deadline read must not
           // replace the escrow the visitor is looking at.
         }
+        setPanelLoading(true);
         try {
-          const [panel, thresh] = await Promise.all([
+          const [panel, thresh, version] = await Promise.all([
             getArbitrators(),
             getDisputeThreshold(),
+            getPanelVersion(),
           ]);
-          setPanelArbitrators(panel || []);
-          setDisputeThreshold(thresh || 1);
-        } catch {
-          // fallback
+          setPanelArbitrators(panel);
+          setDisputeThreshold(thresh);
+          setPanelVersion(version);
+          setPanelError(null);
+        } catch (e) {
+          // #518: a failed panel/threshold read is not an empty panel or a
+          // threshold of 1. Clear previous values so no vote actions render.
+          const readErr = asReadError(e);
+          setPanelArbitrators(null);
+          setDisputeThreshold(null);
+          setPanelVersion(null);
+          setPanelError(
+            `${describeReadFailure(readErr.kind, "arbitrator panel")}${
+              readErr.kind === "unknown" ? ` (${readErr.message})` : ""
+            }`,
+          );
+          ok = false;
+        } finally {
+          setPanelLoading(false);
         }
       } else {
         setDisputeDeadline(null);
+        setPanelArbitrators(null);
+        setDisputeThreshold(null);
+        setPanelVersion(null);
+        setPanelError(null);
+        setDisputeRecord(null);
       }
 
-      // Load off-chain job data and deliverables if available (but only on the
-      // first load, not on every 5s poll; the job ID mapping is immutable).
-      if (!cachedJobId) {
-        try {
-          const job = await fetchJobByEscrow(escrowId);
-          if (job?.id) {
-            setCachedJobId(job.id);
-            setOffChainJobId(job.id);
-            setOffChainJob(job);
-            void loadJobDeliverables(job.id);
-          }
-        } catch {
-          // ignore
-        }
-      }
+      return ok;
     } catch (e) {
       // Keep the last good view: one failed poll must not blank the page.
       setReadFailure(asReadError(e));
+      return false;
     }
   }, [
     escrowId,
@@ -253,16 +280,97 @@ export default function JobDetail() {
     getDisputeDeadline,
     getArbitrators,
     getDisputeThreshold,
+    getPanelVersion,
     hasPendingWrite,
-    loadJobDeliverables,
-    cachedJobId,
   ]);
 
+  // Load off-chain job data once so evidence, approvals and deliverables can
+  // scope to it; this is separate from the escrow poll so the poll callback
+  // stays stable (and does not restart every time the job id resolves).
   useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(timer);
+    if (escrowId === null || offChainJob) return;
+    let cancelled = false;
+    void fetchJobByEscrow(escrowId)
+      .then((job) => {
+        if (cancelled || !job?.id) return;
+        setCachedJobId(job.id);
+        setOffChainJobId(job.id);
+        setOffChainJob(job);
+        void loadJobDeliverables(job.id);
+      })
+      .catch(() => {
+        // Job might not have an off-chain record yet.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [escrowId, offChainJob, loadJobDeliverables]);
+
+  // Poll with exponential backoff after failures (#518), resetting to POLL_MS
+  // on success; cleanup cancels the pending timer and any in-flight follow-up.
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = POLL_MS;
+    const tick = async () => {
+      const ok = await refresh();
+      if (cancelled) return;
+      delay = ok ? POLL_MS : Math.min(delay * 2, MAX_POLL_MS);
+      timer = setTimeout(() => void tick(), delay);
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, [refresh]);
+
+  // Load persisted approval audit records for the dispute (#519).
+  useEffect(() => {
+    if (escrow?.status !== "Disputed") return;
+    const offChainDisputeId = offChainJob?.disputes?.[0]?.id;
+    if (!offChainDisputeId) return;
+    let cancelled = false;
+    setApprovalsLoading(true);
+    setApprovalsError(null);
+    void fetchDisputeApprovals(offChainDisputeId)
+      .then((data) => {
+        if (!cancelled) setApprovalsData(data);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setApprovalsData(null);
+        setApprovalsError(
+          err instanceof Error ? err.message : "Could not load dispute approvals",
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setApprovalsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [escrow?.status, offChainJob?.disputes, approvalsReloadKey]);
+
+  // Read configured anti-griefing bond/limit for the open-dispute form (#520).
+  useEffect(() => {
+    let cancelled = false;
+    setEconomicsError(null);
+    void fetchDisputeEconomics()
+      .then((data) => {
+        if (!cancelled) setEconomics(data);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setEconomics(null);
+        setEconomicsError(
+          err instanceof Error ? err.message : "Could not load dispute terms",
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [economicsReloadKey]);
 
   // Resolve the escrow id to the off-chain job id the messages API scopes to.
   // Nothing is fetched until a wallet is connected: both endpoints require it.
@@ -453,6 +561,7 @@ export default function JobDetail() {
     if (res) {
       setLastHash(res.hash);
       setSplitSuccessNote(`Split approved: ${splitClientPercent}% client / ${100 - splitClientPercent}% freelancer.`);
+      setApprovalsReloadKey((k) => k + 1);
       try {
         const rec = await getDisputeRecord(disputeIdToUse);
         setDisputeRecord(rec);
@@ -955,6 +1064,31 @@ export default function JobDetail() {
                   />
                 </label>
               </p>
+              {economics ? (
+                <p className="muted" data-testid="dispute-economics">
+                  Anti-griefing terms:{" "}
+                  {BigInt(economics.bondAmount) > 0n
+                    ? `a refundable bond of ${economics.bondAmount} base units is escrowed with the dispute and returned on resolution or timeout.`
+                    : "no dispute bond is currently required."}{" "}
+                  {economics.maxActiveDisputesPerAddress > 0
+                    ? `At most ${economics.maxActiveDisputesPerAddress} active disputes are allowed per address.`
+                    : "The active-dispute limit is currently disabled."}
+                </p>
+              ) : economicsError ? (
+                <p role="alert" className="alert alert-error">
+                  Could not load dispute bond/limit terms: {economicsError}{" "}
+                  <button
+                    type="button"
+                    onClick={() => setEconomicsReloadKey((k) => k + 1)}
+                  >
+                    Retry terms
+                  </button>
+                </p>
+              ) : (
+                <p className="muted" role="status">
+                  Loading dispute bond/limit terms…
+                </p>
+              )}
               <button
                 type="submit"
                 disabled={reason.trim().length < MIN_REASON || isPending("dispute", `${escrowId}`)}
@@ -1008,101 +1142,237 @@ export default function JobDetail() {
                 </button>
               )}
 
-              {/* Multi-arbitrator voting progress and approval status (issue #257) */}
+              {/* Multi-arbitrator voting progress and approval status (#257, #518, #519) */}
               <div className="dispute-panel" data-testid="dispute-panel">
                 <h4>Multi-Arbitrator Panel & Voting Progress</h4>
-                <div className="dispute-voting-progress">
-                  <p>
-                    <strong>Approval Progress:</strong>{" "}
-                    <span className="badge badge-active">
-                      {disputeRecord?.status === "Resolved" || (disputeRecord?.status === "UnderReview" && disputeThreshold === 1)
-                        ? `${disputeThreshold} of ${disputeThreshold} approvals`
-                        : `${disputeRecord?.status === "UnderReview" ? 1 : 0} of ${disputeThreshold} approvals required`}
-                    </span>{" "}
-                    ({disputeThreshold} of {panelArbitrators.length > 0 ? panelArbitrators.length : 1} panel members required)
+                {panelLoading && panelArbitrators === null ? (
+                  <p role="status" className="muted">
+                    Loading arbitration panel…
                   </p>
-                  <progress
-                    value={
-                      disputeRecord?.status === "Resolved" || (disputeRecord?.status === "UnderReview" && disputeThreshold === 1)
-                        ? disputeThreshold
-                        : disputeRecord?.status === "UnderReview"
-                        ? 1
-                        : 0
-                    }
-                    max={disputeThreshold}
-                    style={{ width: "100%", height: "8px" }}
-                  />
-                </div>
-
-                {disputeRecord?.status === "Resolved" && (
-                  <p className="alert alert-success" role="status">
-                    Resolution threshold reached ({disputeThreshold} of {disputeThreshold} approvals). Dispute resolution confirmed.
-                  </p>
-                )}
-
-                {panelArbitrators.length > 0 && (
-                  <div className="arbitrator-list">
-                    <h5>Panel Arbitrators ({panelArbitrators.length})</h5>
-                    <ul>
-                      {panelArbitrators.map((arb) => {
-                        const isMe = arb === publicKey;
-                        return (
-                          <li key={arb}>
-                            <code>{shortAddress(arb)}</code>
-                            {isMe && <span className="badge badge-active">You (Arbitrator)</span>}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                )}
-
-                <div className="dispute-split-status">
-                  <h5>Active Proposed Split</h5>
-                  <p>
-                    Client Share:{" "}
-                    <strong>
-                      {formatAmount((unreleasedAmount * BigInt(splitClientPercent)) / 100n, decimals)} {symbol} ({splitClientPercent}%)
-                    </strong>
-                    {" · "}
-                    Freelancer Share:{" "}
-                    <strong>
-                      {formatAmount(unreleasedAmount - (unreleasedAmount * BigInt(splitClientPercent)) / 100n, decimals)} {symbol} ({100 - splitClientPercent}%)
-                    </strong>
-                  </p>
-                </div>
-
-                {splitSuccessNote && (
-                  <p className="alert alert-success" role="status">
-                    {splitSuccessNote}
-                  </p>
-                )}
-
-                {publicKey && panelArbitrators.includes(publicKey) && disputeRecord?.status !== "Resolved" && (
-                  <form onSubmit={handleApproveSplit} className="dispute-vote-form">
-                    <h5>Cast Arbitrator Vote</h5>
-                    <label>
-                      Client Share (%):
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        value={splitClientPercent}
-                        onChange={(e) => setSplitClientPercent(Math.max(0, Math.min(100, Number(e.target.value))))}
-                      />
-                    </label>
-                    <p className="muted">Freelancer receives remainder: {100 - splitClientPercent}%</p>
+                ) : panelError ? (
+                  <div role="alert" className="alert alert-error">
+                    Could not read arbitration panel configuration: {panelError}{" "}
                     <button
-                      type="submit"
-                      disabled={isPending("dispute", `${offChainJob?.disputes?.[0]?.onChainId ?? escrowId}`)}
-                      aria-busy={isPending("dispute", `${offChainJob?.disputes?.[0]?.onChainId ?? escrowId}`)}
+                      type="button"
+                      onClick={() => void refresh()}
+                      disabled={panelLoading}
                     >
-                      {isPending("dispute", `${offChainJob?.disputes?.[0]?.onChainId ?? escrowId}`)
-                        ? "Approving Split…"
-                        : "Approve Split"}
+                      {panelLoading ? "Retrying…" : "Retry panel read"}
                     </button>
-                  </form>
-                )}
+                  </div>
+                ) : panelArbitrators !== null && disputeThreshold !== null ? (
+                  <>
+                    {panelArbitrators.length === 0 ? (
+                      <p className="muted" role="status">
+                        No arbitrators are configured on-chain; voting and approval
+                        actions are unavailable.
+                      </p>
+                    ) : (
+                      <>
+                        {approvalsLoading ? (
+                          <p role="status" className="muted">
+                            Loading approval records…
+                          </p>
+                        ) : approvalsError ? (
+                          <p role="alert" className="alert alert-error">
+                            {approvalsError}{" "}
+                            <button
+                              type="button"
+                              onClick={() => setApprovalsReloadKey((k) => k + 1)}
+                            >
+                              Retry approvals
+                            </button>
+                          </p>
+                        ) : (
+                          (() => {
+                            const activeApprovals = (approvalsData?.approvals ?? []).filter(
+                              (a) =>
+                                panelVersion !== null &&
+                                a.panelVersion === panelVersion &&
+                                panelArbitrators.includes(a.arbitrator),
+                            );
+                            const count = new Set(
+                              activeApprovals.map((a) => a.arbitrator),
+                            ).size;
+                            return (
+                              <>
+                                <div className="dispute-voting-progress">
+                                  <p>
+                                    <strong>Approval Progress:</strong>{" "}
+                                    <span className="badge badge-active">
+                                      {count} of {disputeThreshold} approvals
+                                      {count >= disputeThreshold
+                                        ? ""
+                                        : " required"}
+                                    </span>{" "}
+                                    ({disputeThreshold} of {panelArbitrators.length}{" "}
+                                    panel members required
+                                    {panelVersion !== null
+                                      ? ` · active panel v${panelVersion}`
+                                      : ""}
+                                    )
+                                  </p>
+                                  <progress
+                                    value={Math.min(count, disputeThreshold)}
+                                    max={disputeThreshold}
+                                    style={{ width: "100%", height: "8px" }}
+                                  />
+                                </div>
+
+                                {disputeRecord?.status === "Resolved" && (
+                                  <p className="alert alert-success" role="status">
+                                    Dispute resolution confirmed on-chain with{" "}
+                                    {count} recorded approval
+                                    {count === 1 ? "" : "s"} for the active panel.
+                                  </p>
+                                )}
+
+                                {approvalsData && approvalsData.approvals.length > 0 && (
+                                  <div className="approval-audit">
+                                    <h5>Recorded Approvals</h5>
+                                    <ul>
+                                      {approvalsData.approvals.map((approval) => {
+                                        const valid =
+                                          panelVersion !== null &&
+                                          approval.panelVersion === panelVersion;
+                                        return (
+                                          <li key={approval.id}>
+                                            <code title={approval.arbitrator}>
+                                              {shortAddress(approval.arbitrator)}
+                                            </code>{" "}
+                                            · client {approval.clientShare} / freelancer{" "}
+                                            {approval.freelancerShare} · panel v
+                                            {approval.panelVersion}{" "}
+                                            <span
+                                              className={
+                                                valid
+                                                  ? "badge badge-active"
+                                                  : "badge"
+                                              }
+                                            >
+                                              {valid
+                                                ? "Active panel"
+                                                : "Stale (older panel)"}
+                                            </span>
+                                            {approval.txHash && (
+                                              <>
+                                                {" "}
+                                                ·{" "}
+                                                <code title={approval.txHash}>
+                                                  tx {approval.txHash.slice(0, 10)}…
+                                                </code>
+                                              </>
+                                            )}
+                                          </li>
+                                        );
+                                      })}
+                                    </ul>
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()
+                        )}
+                      </>
+                    )}
+
+                    {panelArbitrators.length > 0 && (
+                      <div className="arbitrator-list">
+                        <h5>Panel Arbitrators ({panelArbitrators.length})</h5>
+                        <ul>
+                          {panelArbitrators.map((arb) => {
+                            const isMe = arb === publicKey;
+                            return (
+                              <li key={arb}>
+                                <code>{shortAddress(arb)}</code>
+                                {isMe && (
+                                  <span className="badge badge-active">
+                                    You (Arbitrator)
+                                  </span>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
+
+                    <div className="dispute-split-status">
+                      <h5>Active Proposed Split</h5>
+                      <p>
+                        Client Share:{" "}
+                        <strong>
+                          {formatAmount(
+                            (unreleasedAmount * BigInt(splitClientPercent)) / 100n,
+                            decimals,
+                          )}{" "}
+                          {symbol} ({splitClientPercent}%)
+                        </strong>
+                        {" · "}
+                        Freelancer Share:{" "}
+                        <strong>
+                          {formatAmount(
+                            unreleasedAmount -
+                              (unreleasedAmount * BigInt(splitClientPercent)) / 100n,
+                            decimals,
+                          )}{" "}
+                          {symbol} ({100 - splitClientPercent}%)
+                        </strong>
+                      </p>
+                    </div>
+
+                    {splitSuccessNote && (
+                      <p className="alert alert-success" role="status">
+                        {splitSuccessNote}
+                      </p>
+                    )}
+
+                    {publicKey &&
+                      panelArbitrators.length > 0 &&
+                      panelArbitrators.includes(publicKey) &&
+                      panelVersion !== null &&
+                      disputeRecord?.status !== "Resolved" && (
+                        <form onSubmit={handleApproveSplit} className="dispute-vote-form">
+                          <h5>Cast Arbitrator Vote</h5>
+                          <label>
+                            Client Share (%):
+                            <input
+                              type="number"
+                              min="0"
+                              max="100"
+                              value={splitClientPercent}
+                              onChange={(e) =>
+                                setSplitClientPercent(
+                                  Math.max(0, Math.min(100, Number(e.target.value))),
+                                )
+                              }
+                            />
+                          </label>
+                          <p className="muted">
+                            Freelancer receives remainder: {100 - splitClientPercent}%
+                          </p>
+                          <button
+                            type="submit"
+                            disabled={isPending(
+                              "dispute",
+                              `${offChainJob?.disputes?.[0]?.onChainId ?? escrowId}`,
+                            )}
+                            aria-busy={isPending(
+                              "dispute",
+                              `${offChainJob?.disputes?.[0]?.onChainId ?? escrowId}`,
+                            )}
+                          >
+                            {isPending(
+                              "dispute",
+                              `${offChainJob?.disputes?.[0]?.onChainId ?? escrowId}`,
+                            )
+                              ? "Approving Split…"
+                              : "Approve Split"}
+                          </button>
+                        </form>
+                      )}
+                  </>
+                ) : null}
               </div>
 
               {/* Notes and attachments the parties submitted (#78). The

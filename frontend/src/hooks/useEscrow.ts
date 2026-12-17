@@ -43,6 +43,7 @@ import {
 } from "../lib/stellar";
 import {
   ContractCallError,
+  ContractReadError,
   SubmissionError,
   asReadError,
   friendlyError,
@@ -1101,30 +1102,66 @@ export function useEscrow() {
     [runRead],
   );
 
-  /** Read the configured arbitrator panel (view). */
+  /**
+   * Read the configured arbitrator panel (view).
+   *
+   * RPC/decoding errors reject (#518): callers must distinguish "the panel is
+   * empty" from "the panel could not be read" and must not enable votes on a
+   * fabricated list.
+   */
   const getArbitrators = useCallback(
     () =>
       runRead(async () => {
-        try {
-          const res = await readContract<unknown[]>(CONTRACT_ADDRESSES.dispute, "arbitrators", []);
-          return (res || []).map((addr) => String(addr));
-        } catch {
-          return [];
+        const res = await readContract<unknown[]>(CONTRACT_ADDRESSES.dispute, "arbitrators", []);
+        if (!Array.isArray(res)) {
+          throw new ContractReadError("unknown", "dispute.arbitrators() did not return a list");
         }
+        return res.map((addr) => String(addr));
       }),
     [runRead],
   );
 
-  /** Read the required panel approval threshold (view). */
+  /**
+   * Read the required panel approval threshold (view). Errors reject instead of
+   * falling back to a threshold of 1 (#518).
+   */
   const getDisputeThreshold = useCallback(
     () =>
       runRead(async () => {
-        try {
-          const res = await readContract<number | bigint>(CONTRACT_ADDRESSES.dispute, "threshold", []);
-          return Number(res);
-        } catch {
-          return 1;
+        const res = await readContract<number | bigint>(
+          CONTRACT_ADDRESSES.dispute,
+          "threshold",
+          [],
+        );
+        const threshold = Number(res);
+        if (!Number.isInteger(threshold) || threshold < 0) {
+          throw new ContractReadError(
+            "unknown",
+            "dispute.threshold() did not return a non-negative integer",
+          );
         }
+        return threshold;
+      }),
+    [runRead],
+  );
+
+  /** Read the current panel version (view). */
+  const getPanelVersion = useCallback(
+    () =>
+      runRead(async () => {
+        const res = await readContract<number | bigint>(
+          CONTRACT_ADDRESSES.dispute,
+          "panel_version",
+          [],
+        );
+        const version = Number(res);
+        if (!Number.isInteger(version) || version < 0) {
+          throw new ContractReadError(
+            "unknown",
+            "dispute.panel_version() did not return a non-negative integer",
+          );
+        }
+        return version;
       }),
     [runRead],
   );
@@ -1175,6 +1212,7 @@ export function useEscrow() {
     getReputation,
     getArbitrators,
     getDisputeThreshold,
+    getPanelVersion,
     getDisputeRecord,
     pendingOps,
     isPending,

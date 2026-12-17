@@ -203,6 +203,9 @@ const disputeEvidence = registry.register(
     fileUrl: z.string().nullable(),
     fileSize: z.number().int().nullable(),
     fileType: z.string().nullable(),
+    checksum: z.string().nullable(),
+    hasInlineContent: z.boolean(),
+    contentUrl: z.string().nullable(),
     createdAt: z.string().datetime(),
     author: z.object({
       stellarAddress: z.string(),
@@ -210,6 +213,41 @@ const disputeEvidence = registry.register(
     }),
   }),
 );
+
+const disputeEvidenceLimits = z.object({
+  maxItems: z.number().int(),
+  maxBytesPerItem: z.number().int(),
+  maxTotalBytes: z.number().int(),
+});
+
+const disputeEvidenceUsage = z.object({
+  items: z.number().int(),
+  totalBytes: z.number().int(),
+});
+
+const disputeEvidencePage = z.object({
+  evidence: z.array(disputeEvidence),
+  pageInfo: z.object({
+    limit: z.number().int(),
+    hasMore: z.boolean(),
+    nextCursor: z.string().nullable(),
+  }),
+  limits: disputeEvidenceLimits,
+  usage: disputeEvidenceUsage,
+});
+
+const disputeApproval = z.object({
+  id: z.string(),
+  panelVersion: z.number().int(),
+  arbitrator: z.string(),
+  clientShare: z.string(),
+  freelancerShare: z.string(),
+  txHash: z.string().nullable(),
+  ledger: z.number().int(),
+  eventId: z.string(),
+  approvedAt: z.string().datetime(),
+  validForActivePanel: z.boolean(),
+});
 
 const rating = registry.register(
   "Rating",
@@ -1077,6 +1115,51 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/disputes/economics",
+  tags: ["Disputes"],
+  summary: "Read admin-configured dispute bond and active-dispute limit",
+  description:
+    "Reads `dispute_bond()` and `max_active_disputes()` from the escrow contract. Returns 502 when the chain cannot be read rather than fabricated defaults.",
+  responses: {
+    200: json(
+      z.object({
+        bondAmount: z.string(),
+        maxActiveDisputesPerAddress: z.number().int(),
+        asset: z.string(),
+      }),
+      "Configured anti-griefing economics",
+    ),
+    502: { description: "Escrow economics read failed" },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/disputes/{id}/approvals",
+  tags: ["Disputes"],
+  summary: "List indexed arbitrator approvals and the active panel consensus",
+  description:
+    "Approvals are persisted from on-chain `approved` events and keyed by dispute, panel version and arbitrator. Includes live `panelVersion`, `threshold` and `panel`; returns 502 if the dispute contract cannot be read.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: {
+    200: json(
+      z.object({
+        disputeId: z.string(),
+        onChainId: z.string(),
+        panelVersion: z.number().int(),
+        threshold: z.number().int(),
+        panel: z.array(z.string()),
+        approvals: z.array(disputeApproval),
+      }),
+      "Approval audit trail and active consensus configuration",
+    ),
+    404: errors[404],
+    502: { description: "Dispute contract read failed" },
+  },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/disputes/{id}",
   tags: ["Disputes"],
   summary: "Get a dispute with its job",
@@ -1088,13 +1171,39 @@ registry.registerPath({
   method: "get",
   path: "/api/disputes/{id}/evidence",
   tags: ["Disputes"],
-  summary: "List notes and attachments attached to a dispute",
+  summary: "List notes and attachments attached to a dispute (paginated, bounded)",
   description:
-    "Visible to the job's client and freelancer and to configured arbitrators; everyone else receives 403.",
+    "Visible to the job's client and freelancer and to configured arbitrators; everyone else receives 403. Returns metadata only (inline data-URL payloads are stripped and fetched via contentUrl), plus cursor pageInfo, per-dispute limits and current usage. Evidence is immutable after arbitration starts.",
   security: auth,
-  request: { params: z.object({ id: z.string() }) },
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      limit: z.coerce.number().int().min(1).max(50).optional(),
+      cursor: z.string().optional(),
+    }),
+  },
   responses: {
-    200: json(z.array(disputeEvidence), "The evidence, oldest first"),
+    200: json(disputeEvidencePage, "One page of evidence metadata, limits and usage"),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/disputes/{id}/evidence/{evidenceId}/content",
+  tags: ["Disputes"],
+  summary: "Download one inline evidence attachment's bytes",
+  description:
+    "Same authorization as the evidence list. Serves inline data-URL attachments on demand; external http(s) attachments keep their direct URL in the listing metadata.",
+  security: auth,
+  request: {
+    params: z.object({ id: z.string(), evidenceId: z.string() }),
+  },
+  responses: {
+    200: { description: "Raw attachment bytes" },
     401: errors[401],
     403: errors[403],
     404: errors[404],
@@ -1106,18 +1215,28 @@ registry.registerPath({
   path: "/api/disputes/{id}/evidence",
   tags: ["Disputes"],
   summary: "Add a note and/or attachment to a dispute (either party, before arbitration)",
+  description:
+    "Enforced transactionally under a per-dispute advisory lock: max 30 items and 20 MiB aggregate attachments per dispute, max 2 MiB per item. Exceeding a quota returns a typed 4xx (EVIDENCE_COUNT_LIMIT, EVIDENCE_BYTES_LIMIT, EVIDENCE_ITEM_TOO_LARGE).",
   security: auth,
   request: {
     params: z.object({ id: z.string() }),
     body: { content: { "application/json": { schema: evidenceSchema } } },
   },
   responses: {
-    201: json(disputeEvidence, "The recorded evidence"),
+    201: json(
+      z.object({
+        evidence: disputeEvidence,
+        usage: disputeEvidenceUsage,
+        limits: disputeEvidenceLimits,
+      }),
+      "The recorded evidence with updated quota usage",
+    ),
     400: errors[400],
     401: errors[401],
     403: errors[403],
     404: errors[404],
     409: errors[409],
+    413: { description: "Attachment exceeds the per-item byte limit" },
   },
 });
 

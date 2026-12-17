@@ -24,6 +24,7 @@ import {
   handleCancelled,
   handleRaised,
   handleRefunded,
+  handleApproved,
   processContractEvents,
   restoreDeadLetterEvent,
   resolveStartLedger,
@@ -251,17 +252,35 @@ describe("chain event history (#72)", () => {
     expect(buildChainEvent(created, "created", eventFields(created))?.amount).toBeNull();
   });
 
-  it("skips an event that belongs to no escrow", () => {
-    // `approved` carries a dispute id in its topic and no escrow id, so there is
-    // nothing to attach the row to.
+  it("records the escrow and combined shares for an approved event (#519)", () => {
     const approved = makeEvent(
       "approved",
-      { arbitrator: Address.fromString(Keypair.random().publicKey()).toScVal() },
+      {
+        escrow_id: nativeToScVal(7n, { type: "u64" }),
+        arbitrator: Address.fromString(Keypair.random().publicKey()).toScVal(),
+        panel_version: nativeToScVal(2, { type: "u32" }),
+        client_share: nativeToScVal(500_000n, { type: "i128" }),
+        freelancer_share: nativeToScVal(1_500_000n, { type: "i128" }),
+      },
       10,
       [nativeToScVal(3n, { type: "u64" })],
     );
 
-    expect(buildChainEvent(approved, "approved", eventFields(approved))).toBeNull();
+    const row = buildChainEvent(approved, "approved", eventFields(approved));
+    expect(row).toMatchObject({ escrowId: 7n, action: "approved", amount: "2000000" });
+  });
+
+  it("skips an event that belongs to no escrow", () => {
+    const event = makeTopicEvent("milestones_updated", 7n, {
+      count: nativeToScVal(2, { type: "u32" }),
+    });
+    const { topic: _topic, ...withoutTopic } = event;
+    const noEscrow: ContractEventLike = {
+      ...withoutTopic,
+      topic: [xdr.ScVal.scvSymbol("milestones_updated")],
+    };
+
+    expect(buildChainEvent(noEscrow, "milestones_updated", eventFields(noEscrow))).toBeNull();
   });
 
   it("composes a key for an event RPC gave no id, so a replayed batch is stable", () => {
@@ -954,6 +973,7 @@ interface FakeMilestone {
 }
 
 interface FakeDispute {
+  id?: string;
   onChainId: bigint | null;
   jobId: string;
   raisedByAddress: string;
@@ -1012,6 +1032,19 @@ type FakeWhere = {
   job?: { escrowId: bigint | null };
 };
 
+interface FakeApprovalRow {
+  id: string;
+  disputeId: string;
+  panelVersion: number;
+  arbitrator: string;
+  clientShare: string;
+  freelancerShare: string;
+  eventId: string;
+  txHash: string | null;
+  ledger: bigint;
+  approvedAt: Date;
+}
+
 interface FakeRatingRow {
   jobId: string;
   raterId: string;
@@ -1028,7 +1061,11 @@ interface FakeRatingRow {
  * assert them. The cast at the end hides Prisma's own promise type, which the
  * fake has no need to reproduce.
  */
-function makeStore(jobs: FakeJob[], ratings: FakeRatingRow[] = []): IndexerStore {
+function makeStore(
+  jobs: FakeJob[],
+  ratings: FakeRatingRow[] = [],
+  approvals: FakeApprovalRow[] = [],
+): IndexerStore {
   const byId = (id: string) => jobs.find((job) => job.id === id);
   const byEscrow = (escrowId: bigint | null) => jobs.filter((job) => job.escrowId === escrowId);
   const related = <T>(where: FakeWhere, pick: (job: FakeJob) => T[]): T[] =>
@@ -1073,6 +1110,17 @@ function makeStore(jobs: FakeJob[], ratings: FakeRatingRow[] = []): IndexerStore
       },
     },
     dispute: {
+      findUnique: async ({
+        where,
+      }: {
+        where: { onChainId: bigint };
+        select?: { id: true };
+      }) => {
+        const dispute = jobs
+          .flatMap((job) => job.disputes)
+          .find((d) => d.onChainId === where.onChainId);
+        return dispute ? { id: dispute.id ?? `dispute_${where.onChainId}` } : null;
+      },
       updateMany: async ({ where, data }: { where: FakeWhere; data: Partial<FakeDispute> }) => {
         const matched = related(where, (job) => job.disputes);
         for (const dispute of matched) Object.assign(dispute, data);
@@ -1106,6 +1154,38 @@ function makeStore(jobs: FakeJob[], ratings: FakeRatingRow[] = []): IndexerStore
           resolvedAt: create.resolvedAt ?? null,
         };
         job.disputes.push(created);
+        return created;
+      },
+    },
+    disputeApproval: {
+      upsert: async ({
+        where,
+        create,
+        update,
+      }: {
+        where: {
+          disputeId_panelVersion_arbitrator: {
+            disputeId: string;
+            panelVersion: number;
+            arbitrator: string;
+          };
+        };
+        create: Record<string, unknown>;
+        update: Record<string, unknown>;
+      }) => {
+        const key = where.disputeId_panelVersion_arbitrator;
+        const existing = approvals.find(
+          (row) =>
+            row.disputeId === key.disputeId &&
+            row.panelVersion === key.panelVersion &&
+            row.arbitrator === key.arbitrator,
+        );
+        if (existing) {
+          Object.assign(existing, update);
+          return existing;
+        }
+        const created = { id: `approval_${approvals.length + 1}`, ...create };
+        approvals.push(created as FakeApprovalRow);
         return created;
       },
     },
@@ -2032,5 +2112,110 @@ describe("milestone_released events (issue #25)", () => {
 
     expect(db.milestoneRow(jobId, 0)).toMatchObject({ status: "RELEASED", releasedAmount: "10" });
     expect(db.jobStatus(ESCROW)).toBe("COMPLETED");
+  });
+});
+describe("approved event persistence (#519)", () => {
+  const ARB_A = Keypair.random().publicKey();
+  const ARB_B = Keypair.random().publicKey();
+
+  function approvedEvent(
+    overrides: { panelVersion?: number; arbitrator?: string; clientShare?: bigint } = {},
+    ledger = 55,
+  ): ContractEventLike {
+    return {
+      ...makeEvent(
+        "approved",
+        {
+          escrow_id: nativeToScVal(7n, { type: "u64" }),
+          arbitrator: Address.fromString(overrides.arbitrator ?? ARB_A).toScVal(),
+          panel_version: nativeToScVal(overrides.panelVersion ?? 1, { type: "u32" }),
+          client_share: nativeToScVal(overrides.clientShare ?? 600n, { type: "i128" }),
+          freelancer_share: nativeToScVal(400n, { type: "i128" }),
+        },
+        ledger,
+        [nativeToScVal(3n, { type: "u64" })],
+      ),
+      txHash: "tx-approved",
+      ledgerClosedAt: "2026-01-02T03:04:05.000Z",
+    };
+  }
+
+  function disputedJob(): FakeJob {
+    return fakeJob({
+      disputes: [
+        {
+          id: "dispute_db_1",
+          onChainId: 3n,
+          jobId: "job_1",
+          raisedByAddress: ALICE,
+          reason: "work incomplete",
+          status: "RAISED",
+          resolvedAt: null,
+        },
+      ],
+    });
+  }
+
+  it("stores ledger, transaction, event id and shares for an approval", async () => {
+    const approvals: FakeApprovalRow[] = [];
+    await dispatchEvent(approvedEvent(), makeStore([disputedJob()], [], approvals));
+
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]).toMatchObject({
+      disputeId: "dispute_db_1",
+      panelVersion: 1,
+      arbitrator: ARB_A,
+      clientShare: "600",
+      freelancerShare: "400",
+      eventId: "evt-55",
+      txHash: "tx-approved",
+      ledger: 55n,
+    });
+    expect(approvals[0].approvedAt.toISOString()).toBe("2026-01-02T03:04:05.000Z");
+  });
+
+  it("is idempotent when the same approval event is replayed", async () => {
+    const approvals: FakeApprovalRow[] = [];
+    const store = makeStore([disputedJob()], [], approvals);
+    const event = approvedEvent();
+
+    await dispatchEvent(event, store);
+    await dispatchEvent(event, store);
+    await dispatchEvent(approvedEvent({ clientShare: 650n }), store);
+
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0].clientShare).toBe("650");
+    expect(approvals[0].freelancerShare).toBe("400");
+  });
+
+  it("retains approvals from an older panel version after rotation", async () => {
+    const approvals: FakeApprovalRow[] = [];
+    const store = makeStore([disputedJob()], [], approvals);
+
+    await dispatchEvent(approvedEvent({ panelVersion: 1 }), store);
+    await dispatchEvent(
+      approvedEvent({ panelVersion: 2, arbitrator: ARB_B, clientShare: 500n }, 56),
+      store,
+    );
+
+    expect(approvals).toHaveLength(2);
+    expect(approvals.map((a) => [a.panelVersion, a.arbitrator])).toEqual([
+      [1, ARB_A],
+      [2, ARB_B],
+    ]);
+  });
+
+  it("throws for an unlinked dispute so the caller dead-letters the event", async () => {
+    const approvals: FakeApprovalRow[] = [];
+    const store = makeStore([fakeJob()], [], approvals);
+    const event = approvedEvent();
+
+    await expect(
+      handleApproved(
+        store as unknown as Parameters<typeof handleApproved>[0],
+        decodeEventFields(event, EVENT_TOPIC_FIELDS.approved),
+        event,
+      ),
+    ).rejects.toThrow(/unlinked dispute/);
   });
 });

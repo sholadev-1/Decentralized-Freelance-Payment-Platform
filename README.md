@@ -133,18 +133,21 @@ state machine, cross-contract calls, and the backend's role — see
 | `cancel_dispute_contract_change()` | Admin-only; cancels a pending dispute-contract rotation |
 | `pending_dispute_contract()` | View: the pending dispute contract and its `effective_at`, if any |
 | `set_dispute_timeout(timeout_seconds)` | Admin-only; configures the positive timeout for future disputes (default: 7 days) |
+| `set_dispute_bond(bond_amount)` | Admin-only; sets the refundable dispute bond in token base units (0 disables; default 0) |
+| `set_max_active_disputes(limit)` | Admin-only; sets the per-address concurrent open-dispute limit (0 disables; default 5) |
+| `forfeit_dispute_bond(escrow_id, recipient)` | Admin-only; forfeits a `Disputed` escrow's refundable bond to `recipient` for a frivolous dispute |
 | `create(client, freelancer, token, milestones, expiry)` | Creates an unfunded escrow and returns its id |
 | `update_milestones(escrow_id, milestones)` | Client-only milestone editing, before funding |
 | `cancel(escrow_id)` | Client-only; closes an unfunded `Created` escrow, which becomes `Cancelled` |
 | `fund(escrow_id)` | Client-only; moves the asset into escrow before expiry and activates the job |
 | `release_milestone(escrow_id, milestone_index)` | Releases a whole milestone to the freelancer |
 | `release_partial(escrow_id, milestone_index, amount)` | Releases part of a milestone; tracks `released_amount` |
-| `open_dispute(escrow_id, initiator)` | Either participant freezes the escrow |
+| `open_dispute(escrow_id, initiator)` | Either participant freezes the escrow, enforcing the active-dispute limit and collecting the refundable bond |
 | `reclaim_after_dispute_timeout(escrow_id)` | Client-only escape hatch once the configured dispute timelock passes |
 | `reclaim_milestone(escrow_id, milestone_index)` | Client-only; refunds one overdue milestone's unreleased remainder once that milestone's own `deadline` passes, without waiting for the escrow expiry. Earlier partial releases are not clawed back |
-| `resolve(escrow_id, client_share, freelancer_share)` | Dispute-contract-only; splits the funds |
+| `resolve(escrow_id, client_share, freelancer_share)` | Dispute-contract-only; splits the funds and returns the recorded dispute bond |
 | `reclaim_expired(escrow_id)` | Client-only refund of the unreleased remainder after expiry; earlier partial releases are not clawed back |
-| `get(escrow_id)` / `dispute_deadline(escrow_id)` / `dispute_contract()` / `dispute_timeout_seconds()` | Read-only views |
+| `get(escrow_id)` / `dispute_deadline(escrow_id)` / `dispute_contract()` / `dispute_timeout_seconds()` / `dispute_bond()` / `max_active_disputes()` / `active_dispute_count(address)` / `get_dispute_bond(escrow_id)` | Read-only views |
 
 ### `dispute`
 
@@ -154,7 +157,8 @@ state machine, cross-contract calls, and the backend's role — see
 | `raise(escrow_id, escrow_contract, raised_by, reason)` | Records the dispute and returns its id; cross-checks that the escrow is `Disputed` and `raised_by` is a party |
 | `approve(dispute_id, arbitrator, client_share, freelancer_share)` | Panel-only vote on a split; rejects negative shares only — the sum must equal the funds held, enforced later by `escrow.resolve` |
 | `arbitrate(dispute_id, client_share, freelancer_share)` | Executes the split once approvals *for that exact split* reach the threshold; cross-calls `escrow.resolve` |
-| `get(dispute_id)` / `dispute_for(escrow_contract, escrow_id)` / `arbitrators()` / `threshold()` | Read-only views |
+| `set_threshold(threshold)` / `set_panel(arbitrators, threshold)` / `add_arbitrator(arbitrator)` / `remove_arbitrator(arbitrator)` | Admin-only panel management; `set_panel` and `remove_arbitrator` bump `panel_version()` |
+| `get(dispute_id)` / `dispute_for(escrow_contract, escrow_id)` / `arbitrators()` / `threshold()` / `panel_version()` | Read-only views |
 
 ### `reputation`
 
@@ -211,9 +215,12 @@ return an **unsigned XDR** for the client to sign, and never a key.
 | `GET` | `/api/escrow/:escrowId/receipt` | — | Printable receipt: job, milestones, releases, transaction links |
 | `POST` | `/api/escrow/sync/:jobId` | ✅ | Link an escrow id to a job |
 | `POST` | `/api/disputes` | ✅ | Build `escrow.open_dispute` and record the dispute |
+| `GET` | `/api/disputes/economics` | — | On-chain dispute bond amount and per-address active-dispute limit (`502` on RPC failure) |
 | `GET` | `/api/disputes/:id` | — | Dispute detail |
-| `GET` | `/api/disputes/:id/evidence` | ✅ parties/panel | Notes and attachments submitted before arbitration |
-| `POST` | `/api/disputes/:id/evidence` | ✅ parties | Add a note and/or attachment while the dispute is `RAISED` |
+| `GET` | `/api/disputes/:id/approvals` | — | Persisted panel approvals with panel version, split, ledger/tx identity, and live panel configuration (`502` on RPC failure) |
+| `GET` | `/api/disputes/:id/evidence?limit=&cursor=` | ✅ parties/panel | Cursor-paginated evidence metadata with quotas and usage; inline payloads stripped |
+| `GET` | `/api/disputes/:id/evidence/:evidenceId/content` | ✅ parties/panel | Raw bytes of one inline evidence attachment |
+| `POST` | `/api/disputes/:id/evidence` | ✅ parties | Add a note and/or attachment while the dispute is `RAISED`, enforcing per-dispute quotas |
 | `POST` | `/api/disputes/:id/resolve` | ✅ + arbitrator | Build `dispute.arbitrate` |
 | `POST` | `/api/reputation` | ✅ | Build `reputation.submit` |
 | `GET` | `/api/reputation/:address` | — | Weighted aggregate reputation, mirroring `reputation.get_aggregate` |

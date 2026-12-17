@@ -17,6 +17,7 @@ const h = vi.hoisted(() => ({
     getDisputeDeadline: vi.fn(),
     getArbitrators: vi.fn(async () => ["GARB1", "GARB2", "GARB3"]),
     getDisputeThreshold: vi.fn(async () => 2),
+    getPanelVersion: vi.fn(async () => 1),
     getDisputeRecord: vi.fn(async (): Promise<DisputeContractData | null> => null),
     approveDisputeSplit: vi.fn(),
     isPending: vi.fn(() => false),
@@ -50,9 +51,29 @@ const h = vi.hoisted(() => ({
   fetchMessages: vi.fn(async () => [] as unknown[]),
   sendMessage: vi.fn(),
   markMessagesRead: vi.fn(async () => 0),
-  // Dispute evidence (#78).
-  fetchDisputeEvidence: vi.fn(async () => [] as unknown[]),
+  // Dispute evidence (#78, #517).
+  fetchDisputeEvidence: vi.fn(async () => ({
+    evidence: [] as unknown[],
+    pageInfo: { limit: 20, hasMore: false, nextCursor: null },
+    limits: { maxItems: 30, maxBytesPerItem: 2 * 1024 * 1024, maxTotalBytes: 20 * 1024 * 1024 },
+    usage: { items: 0, totalBytes: 0 },
+  })),
+  fetchDisputeEvidenceContent: vi.fn(),
   addDisputeEvidence: vi.fn(),
+  // Dispute approvals and anti-griefing economics (#519, #520).
+  fetchDisputeApprovals: vi.fn(async () => ({
+    disputeId: "dispute-1",
+    onChainId: "1",
+    panelVersion: 1,
+    threshold: 2,
+    panel: ["GARB1", "GARB2"],
+    approvals: [] as unknown[],
+  })),
+  fetchDisputeEconomics: vi.fn(async () => ({
+    bondAmount: "0",
+    maxActiveDisputesPerAddress: 5,
+    asset: "base units of the job escrow token",
+  })),
 }));
 
 vi.mock("react-router-dom", () => ({
@@ -86,7 +107,10 @@ vi.mock("../lib/api", () => ({
   sendMessage: h.sendMessage,
   markMessagesRead: h.markMessagesRead,
   fetchDisputeEvidence: h.fetchDisputeEvidence,
+  fetchDisputeEvidenceContent: h.fetchDisputeEvidenceContent,
   addDisputeEvidence: h.addDisputeEvidence,
+  fetchDisputeApprovals: h.fetchDisputeApprovals,
+  fetchDisputeEconomics: h.fetchDisputeEconomics,
 }));
 
 import { ContractReadError } from "../lib/errors";
@@ -156,6 +180,8 @@ beforeEach(() => {
   h.escrow.getArbitrators.mockResolvedValue(["GARB1", "GARB2", "GARB3"]);
   h.escrow.getDisputeThreshold.mockReset();
   h.escrow.getDisputeThreshold.mockResolvedValue(2);
+  h.escrow.getPanelVersion.mockReset();
+  h.escrow.getPanelVersion.mockResolvedValue(1);
   h.escrow.getDisputeRecord.mockReset();
   h.escrow.getDisputeRecord.mockResolvedValue(null);
   h.escrow.approveDisputeSplit.mockReset();
@@ -180,8 +206,29 @@ beforeEach(() => {
   h.linkDisputeId.mockReset();
   h.linkDisputeId.mockResolvedValue({ id: "dispute-1", onChainId: 3 });
   h.fetchDisputeEvidence.mockReset();
-  h.fetchDisputeEvidence.mockResolvedValue([]);
+  h.fetchDisputeEvidence.mockResolvedValue({
+    evidence: [],
+    pageInfo: { limit: 20, hasMore: false, nextCursor: null },
+    limits: { maxItems: 30, maxBytesPerItem: 2 * 1024 * 1024, maxTotalBytes: 20 * 1024 * 1024 },
+    usage: { items: 0, totalBytes: 0 },
+  });
+  h.fetchDisputeEvidenceContent.mockReset();
   h.addDisputeEvidence.mockReset();
+  h.fetchDisputeApprovals.mockReset();
+  h.fetchDisputeApprovals.mockResolvedValue({
+    disputeId: "dispute-1",
+    onChainId: "1",
+    panelVersion: 1,
+    threshold: 2,
+    panel: ["GARB1", "GARB2"],
+    approvals: [],
+  });
+  h.fetchDisputeEconomics.mockReset();
+  h.fetchDisputeEconomics.mockResolvedValue({
+    bondAmount: "0",
+    maxActiveDisputesPerAddress: 5,
+    asset: "base units of the job escrow token",
+  });
 });
 
 afterEach(() => cleanup());
@@ -1003,12 +1050,35 @@ describe("JobDetail partial milestone release (Issue #256)", () => {
         id: "job-1",
         disputes: [{ id: "dispute-1", onChainId: "1", status: "RESOLVED" }],
       });
+      h.fetchDisputeApprovals.mockResolvedValue({
+        disputeId: "dispute-1",
+        onChainId: "1",
+        panelVersion: 1,
+        threshold: 1,
+        panel: ["GARB11111111111111111111111111111111111111111111111111111111"],
+        approvals: [
+          {
+            id: "appr-1",
+            panelVersion: 1,
+            arbitrator: "GARB11111111111111111111111111111111111111111111111111111111",
+            clientShare: "50",
+            freelancerShare: "50",
+            txHash: "TXHASH",
+            ledger: 42,
+            eventId: "evt-1",
+            approvedAt: "2026-01-02T00:00:00.000Z",
+            validForActivePanel: true,
+          },
+        ],
+      });
 
       render(<JobDetail />);
 
       expect(
-        await screen.findByText(/Resolution threshold reached \(1 of 1 approvals\)\. Dispute resolution confirmed\./),
+        await screen.findByText(/Dispute resolution confirmed on-chain with 1 recorded approval for the active panel\./),
       ).toBeTruthy();
+      expect(await screen.findByText("Recorded Approvals")).toBeTruthy();
+      expect(screen.getByText("Active panel")).toBeTruthy();
     });
 
     it("allows a logged-in panel arbitrator to view split proposal and cast vote", async () => {
@@ -1047,5 +1117,146 @@ describe("JobDetail partial milestone release (Issue #256)", () => {
       });
     });
   });
-});
 
+  describe("Dispute panel read failures and approval audit (#518, #519, #520)", () => {
+    it("does not fabricate a default threshold or render vote actions when the panel read fails", async () => {
+      h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+      h.escrow.getArbitrators.mockRejectedValue(new Error("RPC unavailable"));
+      h.escrow.getDisputeThreshold.mockRejectedValue(new Error("RPC unavailable"));
+      h.escrow.getPanelVersion.mockRejectedValue(new Error("RPC unavailable"));
+      h.fetchJobByEscrow.mockResolvedValue({
+        id: "job-1",
+        disputes: [{ id: "dispute-1", onChainId: "1", status: "UNDER_REVIEW" }],
+      });
+
+      render(<JobDetail />);
+
+      expect(await screen.findByRole("alert")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Retry panel read" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Approve Split" })).toBeNull();
+      expect(screen.queryByText(/1 of 1 approvals/)).toBeNull();
+    });
+
+    it("distinguishes an empty panel from a failed read and retries", async () => {
+      h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+      h.escrow.getArbitrators.mockRejectedValueOnce(new Error("timeout"));
+      h.escrow.getDisputeThreshold.mockRejectedValueOnce(new Error("timeout"));
+      h.escrow.getPanelVersion.mockRejectedValueOnce(new Error("timeout"));
+
+      render(<JobDetail />);
+      const retry = await screen.findByRole("button", { name: "Retry panel read" });
+      h.escrow.getArbitrators.mockResolvedValue([]);
+      h.escrow.getDisputeThreshold.mockResolvedValue(1);
+      h.escrow.getPanelVersion.mockResolvedValue(0);
+      fireEvent.click(retry);
+
+      expect(await screen.findByText(/No arbitrators are configured on-chain/)).toBeTruthy();
+      expect(screen.queryByText(/Panel Arbitrators/)).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("shows real approval counts and marks stale panel versions", async () => {
+      h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+      h.escrow.getArbitrators.mockResolvedValue(["GARB1", "GARB2"]);
+      h.escrow.getDisputeThreshold.mockResolvedValue(2);
+      h.escrow.getPanelVersion.mockResolvedValue(2);
+      h.fetchJobByEscrow.mockResolvedValue({
+        id: "job-1",
+        disputes: [{ id: "dispute-1", onChainId: "1", status: "UNDER_REVIEW" }],
+      });
+      h.fetchDisputeApprovals.mockResolvedValue({
+        disputeId: "dispute-1",
+        onChainId: "1",
+        panelVersion: 2,
+        threshold: 2,
+        panel: ["GARB1", "GARB2"],
+        approvals: [
+          {
+            id: "a1",
+            panelVersion: 1,
+            arbitrator: "GARB1",
+            clientShare: "50",
+            freelancerShare: "50",
+            txHash: null,
+            ledger: 10,
+            eventId: "e1",
+            approvedAt: "2026-01-02T00:00:00.000Z",
+            validForActivePanel: false,
+          },
+          {
+            id: "a2",
+            panelVersion: 2,
+            arbitrator: "GARB2",
+            clientShare: "60",
+            freelancerShare: "40",
+            txHash: "TX2",
+            ledger: 11,
+            eventId: "e2",
+            approvedAt: "2026-01-03T00:00:00.000Z",
+            validForActivePanel: true,
+          },
+        ],
+      });
+
+      render(<JobDetail />);
+
+      expect(await screen.findByText(/1 of 2 approvals/)).toBeTruthy();
+      expect(screen.getByText("Stale (older panel)")).toBeTruthy();
+      expect(screen.getByText("Active panel")).toBeTruthy();
+    });
+
+    it("shows the configured bond and active-dispute limit on the open-dispute form", async () => {
+      h.escrow.getEscrow.mockResolvedValue(ACTIVE);
+      h.fetchDisputeEconomics.mockResolvedValue({
+        bondAmount: "1000000",
+        maxActiveDisputesPerAddress: 3,
+        asset: "base units of the job escrow token",
+      });
+
+      render(<JobDetail />);
+
+      const terms = await screen.findByTestId("dispute-economics");
+      expect(terms.textContent).toContain("refundable bond of 1000000 base units");
+      expect(terms.textContent).toContain("At most 3 active disputes");
+    });
+
+    it("backs off polling after failures and stops timers on unmount", async () => {
+      vi.useFakeTimers();
+      let unmount: (() => void) | null = null;
+      try {
+        h.escrow.getEscrow.mockRejectedValue(new Error("RPC down"));
+        const rendered = render(<JobDetail />);
+        unmount = rendered.unmount;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.escrow.getEscrow).toHaveBeenCalledTimes(1);
+        // First failure waits 10s, not the normal 5s cadence.
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(h.escrow.getEscrow).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(h.escrow.getEscrow).toHaveBeenCalledTimes(2);
+        rendered.unmount();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(h.escrow.getEscrow).toHaveBeenCalledTimes(2);
+      } finally {
+        if (unmount) unmount();
+        vi.useRealTimers();
+      }
+    });
+
+    it("shows an error with retry when dispute terms fail to load", async () => {
+      h.escrow.getEscrow.mockResolvedValue(ACTIVE);
+      h.fetchDisputeEconomics.mockRejectedValueOnce(new Error("economics offline"));
+
+      render(<JobDetail />);
+
+      expect(await screen.findByText(/economics offline/)).toBeTruthy();
+      h.fetchDisputeEconomics.mockResolvedValue({
+        bondAmount: "0",
+        maxActiveDisputesPerAddress: 5,
+        asset: "base units of the job escrow token",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Retry terms" }));
+      expect(await screen.findByTestId("dispute-economics")).toBeTruthy();
+    });
+  });
+});

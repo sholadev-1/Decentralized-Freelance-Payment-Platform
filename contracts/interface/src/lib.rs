@@ -99,6 +99,14 @@ pub enum EscrowError {
     /// The dispute contract address is not a usable contract address: it is
     /// an account, the zero contract address, the admin, or the escrow itself.
     InvalidDisputeContract = 22,
+    /// The dispute initiator cannot cover the configured anti-griefing bond.
+    InsufficientDisputeBond = 23,
+    /// The initiator already has the maximum number of open disputes.
+    DisputeLimitReached = 24,
+    /// A dispute bond amount must be non-negative.
+    InvalidDisputeBond = 25,
+    /// There is no bond left to forfeit for this escrow.
+    NoDisputeBond = 26,
 }
 
 // ---------------------------------------------------------------------------

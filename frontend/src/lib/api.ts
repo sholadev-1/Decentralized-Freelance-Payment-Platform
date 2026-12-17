@@ -1143,11 +1143,40 @@ export interface DisputeEvidenceApi {
   disputeId: string;
   note: string | null;
   fileName: string | null;
+  /** External http(s) URL; null when content is stored inline and fetched lazily. */
   fileUrl: string | null;
   fileSize: number | null;
   fileType: string | null;
+  checksum?: string | null;
+  hasInlineContent?: boolean;
+  /** Authorized endpoint that serves this item's inline bytes on demand. */
+  contentUrl?: string | null;
   createdAt: string;
   author?: { stellarAddress: string; displayName?: string | null };
+}
+
+export interface DisputeEvidenceLimits {
+  maxItems: number;
+  maxBytesPerItem: number;
+  maxTotalBytes: number;
+}
+
+export interface DisputeEvidenceUsage {
+  items: number;
+  totalBytes: number;
+}
+
+export interface DisputeEvidencePage {
+  evidence: DisputeEvidenceApi[];
+  pageInfo: { limit: number; hasMore: boolean; nextCursor: string | null };
+  limits: DisputeEvidenceLimits;
+  usage: DisputeEvidenceUsage;
+}
+
+export interface DisputeEvidenceMutation {
+  evidence: DisputeEvidenceApi;
+  usage: DisputeEvidenceUsage;
+  limits: DisputeEvidenceLimits;
 }
 
 export interface AddDisputeEvidenceInput {
@@ -1160,21 +1189,54 @@ export interface AddDisputeEvidenceInput {
 }
 
 /**
- * The evidence on a dispute, oldest first. Readable by the job's two parties and
- * by configured arbitrators; a third party receives a 403 from the API.
+ * One page of evidence metadata, oldest first. Readable by the job's two
+ * parties and configured arbitrators; inline attachment payloads are omitted
+ * from the list and fetched via `fetchDisputeEvidenceContent`.
  */
 export async function fetchDisputeEvidence(
   disputeId: string,
   token: string,
-): Promise<DisputeEvidenceApi[]> {
+  options: { cursor?: string | null; limit?: number } = {},
+): Promise<DisputeEvidencePage> {
+  const params = new URLSearchParams();
+  if (options.cursor) params.set("cursor", options.cursor);
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  const query = params.toString();
   const res = await fetchWithAuth(
     undefined,
-    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence`,
+    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence${
+      query ? `?${query}` : ""
+    }`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load dispute evidence (HTTP ${res.status})`);
-  return (await res.json()) as DisputeEvidenceApi[];
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => null);
+    throw new Error(
+      extractErrorMessage(errorData, `Could not load dispute evidence (HTTP ${res.status})`),
+    );
+  }
+  return (await res.json()) as DisputeEvidencePage;
+}
+
+/** Fetch one inline attachment's bytes on demand. */
+export async function fetchDisputeEvidenceContent(
+  disputeId: string,
+  evidenceId: string,
+  token: string,
+): Promise<Blob> {
+  const res = await fetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence/${encodeURIComponent(
+      evidenceId,
+    )}/content`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    token,
+  );
+  if (!res.ok) {
+    throw new Error(`Could not load attachment content (HTTP ${res.status})`);
+  }
+  return res.blob();
 }
 
 /** Add a note, a file, or both to a dispute before arbitration. */
@@ -1182,7 +1244,7 @@ export async function addDisputeEvidence(
   disputeId: string,
   input: AddDisputeEvidenceInput,
   token: string,
-): Promise<DisputeEvidenceApi> {
+): Promise<DisputeEvidenceMutation> {
   const res = await fetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence`,
@@ -1200,7 +1262,67 @@ export async function addDisputeEvidence(
     const errorData = await res.json().catch(() => null);
     throw new Error(extractErrorMessage(errorData, `Could not add dispute evidence (HTTP ${res.status})`));
   }
-  return (await res.json()) as DisputeEvidenceApi;
+  return (await res.json()) as DisputeEvidenceMutation;
+}
+
+// ---------------------------------------------------------------------------
+// Dispute approvals and anti-griefing economics (#519, #520)
+// ---------------------------------------------------------------------------
+
+export interface DisputeApprovalApi {
+  id: string;
+  panelVersion: number;
+  arbitrator: string;
+  clientShare: string;
+  freelancerShare: string;
+  txHash: string | null;
+  ledger: number;
+  eventId: string;
+  approvedAt: string;
+  validForActivePanel: boolean;
+}
+
+export interface DisputeApprovalsApi {
+  disputeId: string;
+  onChainId: string;
+  panelVersion: number;
+  threshold: number;
+  panel: string[];
+  approvals: DisputeApprovalApi[];
+}
+
+/** Indexed approval audit trail plus live panel consensus configuration. */
+export async function fetchDisputeApprovals(
+  disputeId: string,
+): Promise<DisputeApprovalsApi> {
+  const res = await fetch(
+    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/approvals`,
+  );
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => null);
+    throw new Error(
+      extractErrorMessage(errorData, `Could not load dispute approvals (HTTP ${res.status})`),
+    );
+  }
+  return (await res.json()) as DisputeApprovalsApi;
+}
+
+export interface DisputeEconomicsApi {
+  bondAmount: string;
+  maxActiveDisputesPerAddress: number;
+  asset: string;
+}
+
+/** Admin-configured dispute bond and per-address active-dispute limit. */
+export async function fetchDisputeEconomics(): Promise<DisputeEconomicsApi> {
+  const res = await fetch(`${API_BASE_URL}/api/disputes/economics`);
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => null);
+    throw new Error(
+      extractErrorMessage(errorData, `Could not load dispute economics (HTTP ${res.status})`),
+    );
+  }
+  return (await res.json()) as DisputeEconomicsApi;
 }
 
 // ---------------------------------------------------------------------------

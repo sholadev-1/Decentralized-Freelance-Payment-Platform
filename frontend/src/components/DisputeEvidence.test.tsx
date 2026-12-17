@@ -18,6 +18,7 @@ const h = vi.hoisted(() => ({
   },
   authenticate: vi.fn(async () => "jwt-1"),
   fetchDisputeEvidence: vi.fn(),
+  fetchDisputeEvidenceContent: vi.fn(),
   addDisputeEvidence: vi.fn(),
 }));
 
@@ -25,11 +26,36 @@ vi.mock("../hooks/wallet-context", () => ({ useWallet: () => h.wallet }));
 vi.mock("../lib/api", () => ({
   authenticate: h.authenticate,
   fetchDisputeEvidence: h.fetchDisputeEvidence,
+  fetchDisputeEvidenceContent: h.fetchDisputeEvidenceContent,
   addDisputeEvidence: h.addDisputeEvidence,
 }));
 
 import DisputeEvidence from "./DisputeEvidence";
-import type { DisputeEvidenceApi } from "../lib/api";
+import type { DisputeEvidenceApi, DisputeEvidencePage } from "../lib/api";
+
+const LIMITS = { maxItems: 30, maxBytesPerItem: 2 * 1024 * 1024, maxTotalBytes: 20 * 1024 * 1024 };
+const USAGE = { items: 0, totalBytes: 0 };
+
+function page(
+  evidence: DisputeEvidenceApi[] = [],
+  overrides: Partial<DisputeEvidencePage> = {},
+): DisputeEvidencePage {
+  return {
+    evidence,
+    pageInfo: { limit: 20, hasMore: false, nextCursor: null },
+    limits: LIMITS,
+    usage: USAGE,
+    ...overrides,
+  };
+}
+
+function mutation(entry: DisputeEvidenceApi) {
+  return {
+    evidence: entry,
+    usage: { items: 1, totalBytes: entry.fileSize ?? 0 },
+    limits: LIMITS,
+  };
+}
 
 const CLIENT = "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B";
 
@@ -51,25 +77,33 @@ function evidence(overrides: Partial<DisputeEvidenceApi> = {}): DisputeEvidenceA
 beforeEach(() => {
   h.wallet.publicKey = CLIENT;
   h.fetchDisputeEvidence.mockReset();
-  h.fetchDisputeEvidence.mockResolvedValue([]);
+  h.fetchDisputeEvidence.mockResolvedValue(page());
+  h.fetchDisputeEvidenceContent.mockReset();
   h.addDisputeEvidence.mockReset();
+  URL.createObjectURL = vi.fn(() => "blob:evidence");
+  URL.revokeObjectURL = vi.fn();
 });
 
 afterEach(() => cleanup());
 
 describe("DisputeEvidence", () => {
   it("lists the notes and files already submitted", async () => {
-    h.fetchDisputeEvidence.mockResolvedValue([
-      evidence(),
-      evidence({
-        id: "evidence-2",
-        note: null,
-        fileName: "handoff.zip",
-        fileUrl: "https://example.com/handoff.zip",
-        fileSize: 2048,
-        author: { stellarAddress: CLIENT, displayName: null },
-      }),
-    ]);
+    h.fetchDisputeEvidence.mockResolvedValue(
+      page(
+        [
+          evidence(),
+          evidence({
+            id: "evidence-2",
+            note: null,
+            fileName: "handoff.zip",
+            fileUrl: "https://example.com/handoff.zip",
+            fileSize: 2048,
+            author: { stellarAddress: CLIENT, displayName: null },
+          }),
+        ],
+        { usage: { items: 2, totalBytes: 2048 } },
+      ),
+    );
 
     render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
 
@@ -77,12 +111,13 @@ describe("DisputeEvidence", () => {
     expect(screen.getByText("Client")).toBeTruthy();
     const link = screen.getByRole("link", { name: "handoff.zip" });
     expect(link.getAttribute("href")).toBe("https://example.com/handoff.zip");
-    expect(screen.getByText(/2 KB/)).toBeTruthy();
+    expect(screen.getAllByText(/2 KB/).length).toBeGreaterThan(0);
+    expect(screen.getByTestId("evidence-quota").textContent).toContain("2 / 30 items");
     expect(h.fetchDisputeEvidence).toHaveBeenCalledWith("dispute-1", "jwt-1");
   });
 
   it("submits a note as the connected party", async () => {
-    h.addDisputeEvidence.mockResolvedValue(evidence({ note: "Signed brief" }));
+    h.addDisputeEvidence.mockResolvedValue(mutation(evidence({ note: "Signed brief" })));
 
     render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
     await screen.findByText("No evidence submitted yet.");
@@ -105,7 +140,15 @@ describe("DisputeEvidence", () => {
 
   it("reads a chosen file into the data URL the API accepts", async () => {
     h.addDisputeEvidence.mockResolvedValue(
-      evidence({ note: null, fileName: "proof.txt", fileUrl: "data:text/plain;base64,aGVsbG8=" }),
+      mutation(
+        evidence({
+          note: null,
+          fileName: "proof.txt",
+          fileUrl: null,
+          hasInlineContent: true,
+          checksum: "abc123",
+        }),
+      ),
     );
 
     render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
@@ -149,5 +192,63 @@ describe("DisputeEvidence", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Connect a wallet" }));
     await waitFor(() => expect(h.wallet.connect).toHaveBeenCalled());
+  });
+
+  it("loads the next page with the returned cursor", async () => {
+    h.fetchDisputeEvidence
+      .mockResolvedValueOnce(
+        page([evidence()], {
+          pageInfo: { limit: 1, hasMore: true, nextCursor: "cursor-2" },
+        }),
+      )
+      .mockResolvedValueOnce(page([evidence({ id: "evidence-2", note: "Second page" })]));
+
+    render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
+    await screen.findByText("The signed scope document");
+    fireEvent.click(screen.getByRole("button", { name: "Load more evidence" }));
+
+    expect(await screen.findByText("Second page")).toBeTruthy();
+    expect(h.fetchDisputeEvidence).toHaveBeenLastCalledWith("dispute-1", "jwt-1", {
+      cursor: "cursor-2",
+    });
+    expect(screen.queryByRole("button", { name: "Load more evidence" })).toBeNull();
+  });
+
+  it("fetches inline attachment content lazily and never renders data URLs from metadata", async () => {
+    h.fetchDisputeEvidence.mockResolvedValue(
+      page([
+        evidence({
+          id: "inline-1",
+          note: null,
+          fileName: "secret.txt",
+          fileUrl: null,
+          hasInlineContent: true,
+          fileSize: 5,
+        }),
+      ]),
+    );
+    h.fetchDisputeEvidenceContent.mockResolvedValue(new Blob(["hello"], { type: "text/plain" }));
+
+    render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
+    const button = await screen.findByRole("button", { name: "Load secret.txt" });
+    expect(screen.queryByRole("link", { name: "secret.txt" })).toBeNull();
+    expect(h.fetchDisputeEvidenceContent).not.toHaveBeenCalled();
+
+    fireEvent.click(button);
+    const link = await screen.findByRole("link", { name: "secret.txt" });
+    expect(link.getAttribute("href")).toBe("blob:evidence");
+    expect(h.fetchDisputeEvidenceContent).toHaveBeenCalledWith(
+      "dispute-1",
+      "inline-1",
+      "jwt-1",
+    );
+  });
+
+  it("shows a load error instead of an empty state", async () => {
+    h.fetchDisputeEvidence.mockRejectedValue(new Error("API down"));
+
+    render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByText("API down")).toBeTruthy();
   });
 });

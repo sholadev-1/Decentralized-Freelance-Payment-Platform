@@ -67,6 +67,12 @@ const STRKEY_LEN: u32 = 56;
 /// Seconds a proposed dispute-contract rotation must wait before it can be
 /// applied. Gives participants notice to inspect the new contract or exit.
 pub const DISPUTE_CONTRACT_TIMELOCK_SECONDS: u64 = 2 * 24 * 60 * 60;
+/// Default anti-griefing bond withheld from the dispute initiator (0 = off).
+pub const DEFAULT_DISPUTE_BOND: i128 = 0;
+/// Default maximum number of concurrently open disputes per address
+/// (0 = unlimited). Existing deployments keep this default until the admin
+/// changes it with `set_max_active_disputes`.
+pub const DEFAULT_MAX_ACTIVE_DISPUTES: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -84,6 +90,16 @@ pub enum DataKey {
     DisputeDeadline(u64),
     /// A proposed dispute contract and the timestamp it becomes applicable.
     PendingDisputeContract,
+    /// Refundable bond (token base units) required to open a dispute.
+    DisputeBondAmount,
+    /// Maximum concurrently open disputes per initiator address (0 = unlimited).
+    MaxActiveDisputes,
+    /// Number of currently open disputes initiated by an address.
+    ActiveDisputeCount(Address),
+    /// Address that paid the dispute bond for an escrow.
+    DisputeInitiator(u64),
+    /// Bond amount currently escrowed for an escrow (0 when none/forfeited).
+    DisputeBond(u64),
 }
 
 /// A queued dispute-contract rotation awaiting its timelock.
@@ -147,6 +163,47 @@ pub struct DisputeOpened {
     #[topic]
     pub escrow_id: u64,
     pub initiator: Address,
+    pub bond_amount: i128,
+}
+
+/// Admin changed the dispute bond requirement.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeBondUpdated {
+    #[topic]
+    pub admin: Address,
+    pub old_bond: i128,
+    pub new_bond: i128,
+}
+
+/// Admin changed the per-address active-dispute limit.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeLimitUpdated {
+    #[topic]
+    pub admin: Address,
+    pub old_limit: u32,
+    pub new_limit: u32,
+}
+
+/// A dispute bond was returned to its initiator on resolution or timeout.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeBondRefunded {
+    #[topic]
+    pub escrow_id: u64,
+    pub initiator: Address,
+    pub amount: i128,
+}
+
+/// A dispute bond was forfeited to an admin-chosen recipient (frivolous dispute).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeBondForfeited {
+    #[topic]
+    pub escrow_id: u64,
+    pub recipient: Address,
+    pub amount: i128,
 }
 
 #[contractevent]
@@ -275,6 +332,105 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::DisputeTimeoutSeconds, &timeout_seconds);
         Self::extend_instance(&env);
+        Ok(())
+    }
+
+    /// Set the refundable dispute bond in token base units. Admin only.
+    /// A zero bond disables the bond requirement.
+    pub fn set_dispute_bond(env: Env, bond_amount: i128) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        if bond_amount < 0 {
+            return Err(EscrowError::InvalidDisputeBond);
+        }
+        let old_bond: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::DisputeBondAmount)
+            .unwrap_or(DEFAULT_DISPUTE_BOND);
+        env.storage()
+            .instance()
+            .set(&DataKey::DisputeBondAmount, &bond_amount);
+        Self::extend_instance(&env);
+        DisputeBondUpdated {
+            admin,
+            old_bond,
+            new_bond: bond_amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Set the maximum number of concurrently open disputes per address.
+    /// Admin only. Zero disables the limit.
+    pub fn set_max_active_disputes(env: Env, limit: u32) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        let old_limit: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxActiveDisputes)
+            .unwrap_or(DEFAULT_MAX_ACTIVE_DISPUTES);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxActiveDisputes, &limit);
+        Self::extend_instance(&env);
+        DisputeLimitUpdated {
+            admin,
+            old_limit,
+            new_limit: limit,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Forfeit the dispute bond of a `Disputed` escrow to `recipient` (admin
+    /// only). Used when a dispute is deemed frivolous: the bond is distributed
+    /// instead of refunded, and the later resolve/timeout still decrements the
+    /// initiator's active-dispute count without paying the bond twice.
+    pub fn forfeit_dispute_bond(
+        env: Env,
+        escrow_id: u64,
+        recipient: Address,
+    ) -> Result<(), EscrowError> {
+        Self::require_not_paused(&env)?;
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        let escrow = Self::load(&env, escrow_id)?;
+        if escrow.status != EscrowStatus::Disputed {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let bond = Self::load_dispute_bond(&env, escrow_id);
+        if bond <= 0 {
+            return Err(EscrowError::NoDisputeBond);
+        }
+        // Effect before interaction: zero the recorded bond.
+        let bond_key = DataKey::DisputeBond(escrow_id);
+        env.storage().persistent().remove(&bond_key);
+        Self::extend_instance(&env);
+        token::Client::new(&env, &escrow.token).transfer(
+            &env.current_contract_address(),
+            &recipient,
+            &bond,
+        );
+        DisputeBondForfeited {
+            escrow_id,
+            recipient,
+            amount: bond,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -782,6 +938,31 @@ impl EscrowContract {
             return Err(EscrowError::Unauthorized);
         }
 
+        // Anti-griefing limit (#520): count currently open disputes initiated by
+        // this address (0 = unlimited). Checked before any state change.
+        let limit: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxActiveDisputes)
+            .unwrap_or(DEFAULT_MAX_ACTIVE_DISPUTES);
+        let active = Self::load_active_count(&env, &initiator);
+        if limit > 0 && active >= limit {
+            return Err(EscrowError::DisputeLimitReached);
+        }
+
+        // Refundable bond (#520): check balance before effects, then move the
+        // bond into escrow alongside the frozen milestone funds.
+        let bond: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::DisputeBondAmount)
+            .unwrap_or(DEFAULT_DISPUTE_BOND);
+        let token = token::Client::new(&env, &escrow.token);
+        if bond > 0 && token.balance(&initiator) < bond {
+            return Err(EscrowError::InsufficientDisputeBond);
+        }
+
+        // Effects before interactions.
         escrow.status = EscrowStatus::Disputed;
         Self::save(&env, escrow_id, &escrow);
 
@@ -804,9 +985,17 @@ impl EscrowContract {
             .persistent()
             .extend_ttl(&deadline_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
+        Self::store_dispute_bond(&env, escrow_id, &initiator, bond);
+        Self::set_active_count(&env, &initiator, active + 1)?;
+
+        if bond > 0 {
+            token.transfer(&initiator, env.current_contract_address(), &bond);
+        }
+
         DisputeOpened {
             escrow_id,
             initiator,
+            bond_amount: bond,
         }
         .publish(&env);
         Ok(())
@@ -834,18 +1023,26 @@ impl EscrowContract {
         }
 
         let unreleased = Self::remaining(&escrow)?;
+        let (initiator, bond) = Self::take_dispute_bond(&env, escrow_id);
+        Self::release_active_count(&env, &initiator);
 
         // Effects before interaction.
         escrow.status = EscrowStatus::Refunded;
         Self::save(&env, escrow_id, &escrow);
 
+        let contract = env.current_contract_address();
+        let token = token::Client::new(&env, &escrow.token);
         if unreleased > 0 {
-            let contract = env.current_contract_address();
-            token::Client::new(&env, &escrow.token).transfer(
-                &contract,
-                &escrow.client,
-                &unreleased,
-            );
+            token.transfer(&contract, &escrow.client, &unreleased);
+        }
+        if bond > 0 {
+            token.transfer(&contract, &initiator, &bond);
+            DisputeBondRefunded {
+                escrow_id,
+                initiator,
+                amount: bond,
+            }
+            .publish(&env);
         }
 
         Refunded {
@@ -883,6 +1080,8 @@ impl EscrowContract {
             return Err(EscrowError::InvalidStatus);
         }
         validate_resolution_split(Self::remaining(&escrow)?, client_share, freelancer_share)?;
+        let (initiator, bond) = Self::take_dispute_bond(&env, escrow_id);
+        Self::release_active_count(&env, &initiator);
 
         // Effects before interaction: mark every milestone fully released and complete.
         for i in 0..escrow.milestones.len() {
@@ -897,7 +1096,7 @@ impl EscrowContract {
         escrow.status = EscrowStatus::Completed;
         Self::save(&env, escrow_id, &escrow);
 
-        // Interaction: distribute.
+        // Interaction: distribute the milestone funds plus any refundable bond.
         let token = token::Client::new(&env, &escrow.token);
         let contract = env.current_contract_address();
         if client_share > 0 {
@@ -905,6 +1104,15 @@ impl EscrowContract {
         }
         if freelancer_share > 0 {
             token.transfer(&contract, &escrow.freelancer, &freelancer_share);
+        }
+        if bond > 0 {
+            token.transfer(&contract, &initiator, &bond);
+            DisputeBondRefunded {
+                escrow_id,
+                initiator,
+                amount: bond,
+            }
+            .publish(&env);
         }
 
         Resolved {
@@ -1081,6 +1289,44 @@ impl EscrowContract {
             .unwrap_or(DEFAULT_DISPUTE_TIMEOUT_SECONDS))
     }
 
+    /// Read the configured refundable dispute bond in token base units (view).
+    pub fn dispute_bond(env: Env) -> Result<i128, EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        Ok(env
+            .storage()
+            .instance()
+            .get(&DataKey::DisputeBondAmount)
+            .unwrap_or(DEFAULT_DISPUTE_BOND))
+    }
+
+    /// Read the configured max concurrently open disputes per address (view).
+    pub fn max_active_disputes(env: Env) -> Result<u32, EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        Ok(env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxActiveDisputes)
+            .unwrap_or(DEFAULT_MAX_ACTIVE_DISPUTES))
+    }
+
+    /// Read how many disputes an address currently has open (view).
+    pub fn active_dispute_count(env: Env, address: Address) -> Result<u32, EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        Ok(Self::load_active_count(&env, &address))
+    }
+
+    /// Read the bond currently held for an escrow (view).
+    pub fn get_dispute_bond(env: Env, escrow_id: u64) -> Result<i128, EscrowError> {
+        Self::load(&env, escrow_id)?;
+        Ok(Self::load_dispute_bond(&env, escrow_id))
+    }
+
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
@@ -1124,6 +1370,82 @@ impl EscrowContract {
             total = total.checked_add(unpaid).ok_or(EscrowError::Overflow)?;
         }
         Ok(total)
+    }
+
+    fn load_active_count(env: &Env, address: &Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ActiveDisputeCount(address.clone()))
+            .unwrap_or(0)
+    }
+
+    fn set_active_count(env: &Env, address: &Address, count: u32) -> Result<(), EscrowError> {
+        let key = DataKey::ActiveDisputeCount(address.clone());
+        if count == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &count);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+        Ok(())
+    }
+
+    fn release_active_count(env: &Env, address: &Address) {
+        let current = Self::load_active_count(env, address);
+        let next = current.saturating_sub(1);
+        let key = DataKey::ActiveDisputeCount(address.clone());
+        if next == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &next);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+    }
+
+    fn store_dispute_bond(env: &Env, escrow_id: u64, initiator: &Address, bond: i128) {
+        let initiator_key = DataKey::DisputeInitiator(escrow_id);
+        env.storage().persistent().set(&initiator_key, initiator);
+        env.storage()
+            .persistent()
+            .extend_ttl(&initiator_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        let bond_key = DataKey::DisputeBond(escrow_id);
+        env.storage().persistent().set(&bond_key, &bond);
+        env.storage()
+            .persistent()
+            .extend_ttl(&bond_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    fn load_dispute_bond(env: &Env, escrow_id: u64) -> i128 {
+        let key = DataKey::DisputeBond(escrow_id);
+        let bond: Option<i128> = env.storage().persistent().get(&key);
+        if bond.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+        bond.unwrap_or(0)
+    }
+
+    /// Remove and return the initiator/bond for an escrow leaving `Disputed`.
+    fn take_dispute_bond(env: &Env, escrow_id: u64) -> (Address, i128) {
+        let bond = Self::load_dispute_bond(env, escrow_id);
+        let initiator_key = DataKey::DisputeInitiator(escrow_id);
+        let initiator: Option<Address> = env.storage().persistent().get(&initiator_key);
+        env.storage().persistent().remove(&initiator_key);
+        let bond_key = DataKey::DisputeBond(escrow_id);
+        env.storage().persistent().remove(&bond_key);
+        // Instances initialized before this feature have no stored initiator;
+        // fall back to the client (historically the default dispute opener).
+        let escrow: Option<EscrowData> =
+            env.storage().persistent().get(&DataKey::Escrow(escrow_id));
+        let fallback = escrow
+            .map(|e| e.client)
+            .unwrap_or_else(|| env.current_contract_address());
+        (initiator.unwrap_or(fallback), bond)
     }
 
     /// Read `DataKey::DisputeDeadline(id)`, refreshing its TTL when present.

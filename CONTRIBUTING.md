@@ -160,23 +160,27 @@ Details of the dispute panel and timelock are in
 | escrow | `apply_dispute_contract()` | admin-only; applies the pending rotation after the timelock |
 | escrow | `cancel_dispute_contract_change()` | admin-only; cancels the pending rotation |
 | escrow | `set_dispute_timeout(timeout_seconds)` | admin-only; sets the positive timeout used by future disputes |
+| escrow | `set_dispute_bond(bond_amount)` | admin-only; refundable bond in token base units (0 disables, default 0) |
+| escrow | `set_max_active_disputes(limit)` | admin-only; per-address concurrent open-dispute limit (0 disables, default 5) |
+| escrow | `forfeit_dispute_bond(escrow_id, recipient)` | admin-only; forfeits a `Disputed` escrow's bond to `recipient` (frivolous dispute) |
 | escrow | `create(client, freelancer, token, milestones, expiry)` | validates amounts/expiry; returns id |
 | escrow | `update_milestones(escrow_id, milestones)` | client-only, while still `Created` (before funding); re-validates and recomputes the total |
 | escrow | `cancel(escrow_id)` | client-only, while still `Created`; closes the escrow as `Cancelled` and emits a `cancelled` event |
 | escrow | `fund(escrow_id)` | client deposits the total before the expiry timestamp |
 | escrow | `release_milestone(escrow_id, milestone_index)` | client-only; completes the job on the last one |
 | escrow | `release_partial(escrow_id, milestone_index, amount)` | client-only; pays part of a milestone and tracks `released_amount` |
-| escrow | `open_dispute(escrow_id, initiator)` | either party; freezes the escrow and starts the dispute timelock |
-| escrow | `resolve(escrow_id, client_share, freelancer_share)` | **dispute contract only**; shares must sum to the funds held |
+| escrow | `open_dispute(escrow_id, initiator)` | either party; checks the active-dispute limit, collects the refundable bond, freezes the escrow, and starts the dispute timelock |
+| escrow | `resolve(escrow_id, client_share, freelancer_share)` | **dispute contract only**; shares must sum to the funds held; returns the recorded bond |
 | escrow | `reclaim_expired(escrow_id)` | client-only refund of the unreleased remainder after expiry; earlier releases are not clawed back |
 | escrow | `reclaim_milestone(escrow_id, milestone_index)` | client-only refund of one overdue milestone's unreleased remainder once that milestone's own `deadline` passes; closes the escrow as `Refunded` when nothing is left outstanding |
 | escrow | `reclaim_after_dispute_timeout(escrow_id)` | client refund from `Disputed` once the dispute deadline passes |
-| escrow | `get(escrow_id)` / `dispute_contract()` / `dispute_deadline(escrow_id)` | views |
+| escrow | `get(escrow_id)` / `dispute_contract()` / `dispute_deadline(escrow_id)` / `dispute_bond()` / `max_active_disputes()` / `active_dispute_count(address)` / `get_dispute_bond(escrow_id)` | views |
 | dispute | `init(arbitrators, threshold)` | one-time; unique panel addresses, valid threshold, every panel member authorizes |
 | dispute | `raise(escrow_id, escrow_contract, raised_by, reason)` | verifies escrow is Disputed and caller is a party |
 | dispute | `approve(dispute_id, arbitrator, client_share, freelancer_share)` | panel-only; records an approval of a specific split |
 | dispute | `arbitrate(dispute_id, client_share, freelancer_share)` | needs `threshold` matching approvals; cross-calls `escrow.resolve` |
-| dispute | `get(dispute_id)` / `dispute_for(escrow_contract, escrow_id)` / `arbitrators()` / `threshold()` | views |
+| dispute | `set_threshold(threshold)` / `set_panel(arbitrators, threshold)` / `add_arbitrator(arbitrator)` / `remove_arbitrator(arbitrator)` | admin-only panel management; `set_panel` and `remove_arbitrator` bump `panel_version()` |
+| dispute | `get(dispute_id)` / `dispute_for(escrow_contract, escrow_id)` / `arbitrators()` / `threshold()` / `panel_version()` | views |
 | reputation | `init(admin, escrow_contract)` | one-time |
 | reputation | `set_escrow_contract(escrow_contract)` | admin-only; rotates the trusted escrow contract |
 | reputation | `submit(rater, ratee, escrow_id, score)` | verified against escrow; 1–5 |

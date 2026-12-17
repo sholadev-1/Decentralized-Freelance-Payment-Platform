@@ -15,6 +15,8 @@ with a configurable timelock escape hatch if they never do.
 
 ```
 1. Either party calls  escrow.open_dispute(escrow_id, initiator)
+     → checks the initiator's active-dispute limit and, if configured,
+       transfers the refundable dispute bond into escrow
      → escrow status: Active → Disputed
      → records a dispute deadline (now + configured timeout; default 7 days)
 
@@ -36,7 +38,12 @@ with a configurable timelock escape hatch if they never do.
 
 5. The client calls   escrow.reclaim_after_dispute_timeout(escrow_id)
      → only after the dispute deadline, only while Disputed
-     → refunds the unreleased funds; escrow status: Disputed → Refunded
+     → refunds the unreleased funds and returns the refundable dispute bond
+     → escrow status: Disputed → Refunded
+
+   If the panel finds the dispute frivolous, the admin can call
+   escrow.forfeit_dispute_bond(escrow_id, recipient) while the escrow is
+   Disputed: the bond is paid to `recipient` instead of being returned.
 ```
 
 ### On-chain dispute status
@@ -82,6 +89,21 @@ negative share, paused) does not change the status.
   fires after the deadline, only from `Disputed`, and moves the escrow to
   `Refunded`. A late ruling then fails `escrow.resolve`'s status check, so funds
   cannot be paid out twice.
+- **Panel reads fail closed.** Clients and the backend read `arbitrators()`,
+  `threshold()`, and `panel_version()` directly from the dispute contract. A
+  failed or malformed RPC response is surfaced as an error (HTTP `502` on
+  backend routes), never replaced with a fabricated empty panel, threshold of
+  `1`, or panel version `0`. The UI only renders vote/resolve actions after all
+  three reads succeed, and distinguishes a genuinely empty panel from a failed
+  read.
+- **Votes are auditable and panel-versioned.** The `Approved` event carries
+  `escrow_id`, `arbitrator`, `panel_version`, and the approved shares. The
+  indexer upserts each vote into `DisputeApproval`, uniquely keyed by
+  `(disputeId, panelVersion, arbitrator)`, together with event id, ledger,
+  transaction hash, and timestamp, so replaying or duplicating an event is
+  idempotent. `GET /api/disputes/:id/approvals` returns the persisted votes and
+  live panel configuration; votes from an older panel version are flagged
+  invalid after a rotation and are ignored by the UI's approval count.
 
 ## Off-chain record
 
@@ -159,7 +181,7 @@ The `clientShare`/`freelancerShare` of a `REFUNDED` dispute are **not** a
 settlement split: a refund sends the entire remaining balance to the client, and
 the indexer does not invent a share split it was never told.
 
-## Evidence (issue #78)
+## Evidence (issue #78, hardened in #517)
 
 A dispute's `reason` is a short string written when it is raised. Before the
 panel rules, each party can also attach **evidence**: a free-text note, a file,
@@ -167,22 +189,92 @@ or both. Evidence is off-chain and never touches the contracts — arbitration
 still keys on the on-chain dispute id and the approved split.
 
 - **Who may write.** Only the job's client and freelancer, and only while the
-dispute is `RAISED`. `PENDING` is an intent that never reached the chain;
-`UNDER_REVIEW` means arbitration has started, and `RESOLVED`/`REFUNDED` are
-closed. Those states return `409` (or `404` for a `PENDING` dispute, which is
-not visible at all).
-- **Who may read.** The two parties and addresses in `ARBITRATOR_ADDRESSES`.
+  dispute is `RAISED`. `PENDING` is an intent that never reached the chain;
+  `UNDER_REVIEW` means arbitration has started, and `RESOLVED`/`REFUNDED` are
+  closed. Those states return `409` (or `404` for a `PENDING` dispute, which is
+  not visible at all).
+- **Immutability.** Evidence cannot be edited or deleted after submission. This
+  keeps the arbitration record append-only for both parties and the panel; a
+  party who needs to correct the record submits an additional note while the
+  dispute is still `RAISED`.
+- **Who may read.** The two parties and addresses in the configured panel.
   This is tighter than the dispute row itself (`GET /api/disputes/:id` is
   public): attachments can be private work product. An empty panel grants
   nobody, the same fail-closed rule as resolution.
 - **Shape.** `DisputeEvidence` rows carry `note`, `fileName`, `fileUrl`,
-  `fileSize`, `fileType` and the author. The attachment follows the milestone
-  deliverable pattern: an external `http(s)` URL or an inline `data:` URL from
-  the browser's FileReader, capped at **2 MiB** by both the request schema and
-  the form. That keeps attachments in the existing storage path; a deployment
-  with object storage can store the uploaded object's URL in `fileUrl` instead.
-- **Ordering.** Reads are oldest-first so the panel sees the exchange in the
-  order it happened.
+  `fileSize`, `fileType`, author, and a SHA-256 `checksum` of the attachment.
+  An attachment is an external `http(s)` URL or an inline `data:` URL from the
+  browser's FileReader.
+- **Quotas.** Per dispute, enforced inside one serialized transaction
+  (`pg_advisory_xact_lock` on the dispute id) so concurrent uploads cannot race
+  past them:
+  - at most **30** evidence items (notes and files together);
+  - at most **2 MiB** per item (`fileSize` and inline data URL length);
+  - at most **20 MiB** aggregate attachment bytes.
+  Quota violations return typed 4xx responses: `413` (`EVIDENCE_ITEM_TOO_LARGE`)
+  for an oversized single attachment, `409` (`EVIDENCE_COUNT_LIMIT`) for the
+  item cap, `409` (`EVIDENCE_BYTES_LIMIT`) for aggregate byte overflow, `400`
+  (`VALIDATION_ERROR`) for malformed input, and `409` for closed disputes. The
+  limits and current usage are returned in every listing/mutation envelope so
+  clients can display them.
+- **Pagination and lazy content.** Listings are oldest-first
+  (`createdAt`, `id`) and cursor-paginated with `limit` (default 20, max 50)
+  and `cursor`; the response contains `{ evidence, pageInfo, limits, usage }`,
+  where `pageInfo` carries `nextCursor` and `hasMore`. Inline `data:` payloads
+  are never returned in the listing: metadata exposes `checksum` and
+  `hasInlineContent`, and the raw bytes are fetched one item at a time from
+  `GET /api/disputes/:id/evidence/:evidenceId/content` (authorized identically
+  to the listing, `Cache-Control: private`). External URLs stay direct links.
+  This bounds response sizes regardless of attachment size or item count.
+
+## Dispute bond and active-dispute limits (#520)
+
+`open_dispute` also enforces anti-griefing economics, both admin-configurable on
+the escrow contract:
+
+- **Refundable initiator bond.** `escrow.dispute_bond()` is the bond amount in
+  the escrow token's base units (`0` disables it; initial default `0`).
+  `escrow.open_dispute(escrow_id, initiator)` transfers that amount from the
+  initiator into the escrow alongside freezing it, stores the initiator and bond
+  per escrow, and records the amount in the `dispute_opened` event. If the
+  initiator's token balance or allowance is insufficient, `open_dispute` fails
+  with `InsufficientDisputeBond` and the escrow stays `Active`.
+- **Returned on good-faith resolution or timeout.** `escrow.resolve` (the panel
+  ruling) and `client reclaim_after_dispute_timeout` both return the stored bond
+  to its initiator and emit `DisputeBondRefunded`; the bond is tracked separately
+  from milestone funds, so client/freelancer shares still sum to the escrow's
+  remaining job funds only. A timeout refund initiated by the client therefore
+  returns the bond to whichever party (client or freelancer) opened the dispute.
+  Cancelling an unfunded escrow never involves a disputable bond; in-progress
+  `reclaim_milestone`/`reclaim_expired` cannot run while `Disputed`.
+- **Forfeiture on frivolous disputes.** The admin can call
+  `escrow.forfeit_dispute_bond(escrow_id, recipient)` while the escrow is
+  `Disputed` and a bond is recorded. It zeroes the stored bond and transfers it
+  to `recipient`, emitting `DisputeBondForfeited`. Subsequent resolve/timeout
+  still release the active-dispute slot but find no bond, so the same bond can
+  never be refunded and forfeited twice (`NoDisputeBond` if none remains).
+- **Active-dispute limit per address.** `escrow.max_active_disputes()` bounds
+  concurrently open disputes per initiator address (initial default `5`; `0`
+  disables the limit). `open_dispute` rejects with `DisputeLimitReached` once
+  the initiator has that many disputes open. Resolution and the timeout refund
+  release the slot (the active count is observable via
+  `escrow.active_dispute_count(address)`); forfeiture transfers the bond but
+  does not close the escrow, so the slot is still released when the dispute
+  later resolves or times out.
+- **Admin configuration and views.** `set_dispute_bond(amount)` (non-negative;
+  rejects with `InvalidDisputeBond`) and `set_max_active_disputes(limit)` are
+  admin-only, emit `DisputeBondUpdated` / `DisputeLimitUpdated`, and apply to
+  future `open_dispute` calls. Views: `dispute_bond()`, `max_active_disputes()`,
+  `active_dispute_count(address)`, `get_dispute_bond(escrow_id)`.
+- **Conservation and decimals.** Bond amounts are token base units, matching
+  every escrow cash movement, so non-7-decimal assets work without conversion.
+  At every point `escrow token balance >= remaining job funds + recorded bond`;
+  resolution pays exactly `client_share + freelancer_share` (the remaining job
+  funds) and the bond returns as a separate transfer, preserving conservation.
+- **Backend and UX.** `GET /api/disputes/economics` reads both views from the
+  escrow contract and returns `{ bondAmount, maxActiveDisputesPerAddress }`
+  (`502 ESCROW_ECONOMICS_READ_FAILED` on RPC failure, never defaults). The job
+  page shows the bond stake and per-address limit (with retry on read failure).
 
 ## API summary
 
@@ -190,8 +282,11 @@ not visible at all).
 |-------|-----|--------------|
 | `POST /api/disputes` | a party | Upserts the job's dispute row (the reason lives here) and returns the `escrow.open_dispute` XDR. Idempotent per job. |
 | `GET /api/disputes/:id` | anyone | The row, with its party addresses. |
-| `GET /api/disputes/:id/evidence` | a party or an `ARBITRATOR_ADDRESSES` member | Notes and attachments, oldest first. |
-| `POST /api/disputes/:id/evidence` | a party | Adds a note and/or attachment while the dispute is `RAISED`. |
+| `GET /api/disputes/economics` | anyone | Bond amount and per-address active-dispute limit read from the escrow contract (`502` on RPC failure). |
+| `GET /api/disputes/:id/approvals` | anyone | Persisted `Approved` votes from the indexer plus live `panel`, `threshold`, `panelVersion`, with `validForActivePanel` per vote (`502` if the panel read fails). |
+| `GET /api/disputes/:id/evidence?limit=&cursor=` | a party or panel member | Cursor-paginated evidence metadata, oldest first, with `pageInfo`, `limits`, and `usage`; inline payloads are stripped. |
+| `GET /api/disputes/:id/evidence/:evidenceId/content` | a party or panel member | Raw bytes for one inline attachment, with authorization matching the listing. |
+| `POST /api/disputes/:id/evidence` | a party | Adds a note and/or attachment while the dispute is `RAISED`; enforces quotas transactionally and returns `{ evidence, usage, limits }`. |
 | `POST /api/disputes/:id/raise` | a party | Returns the `dispute.raise` XDR, using the stored reason. `409` if the dispute is already on-chain. |
 | `POST /api/disputes/:id/sync` | a party | Records the on-chain dispute id returned by `raise`. |
 | `POST /api/disputes/:id/resolve` | an `ARBITRATOR_ADDRESSES` member | Returns the `dispute.arbitrate` XDR for a split. `409` until the dispute is on-chain. Shares are whole units of the **job's** asset and are converted at that asset's `decimals` (issue #35), so a non-7-decimal token is encoded correctly; an asset the registry does not know is a `400`. |
@@ -226,6 +321,9 @@ member calls `dispute.approve` with the **same** shares before anyone calls
 - There is no slashing or bonding for arbitrators who approve a bad split.
 - The timelock is measured from `open_dispute` and is not extendable; a panel
   that needs more time must rule before the deadline or the client can reclaim.
+- Dispute bonds and active-dispute limits raise the cost of spam but are not a
+  slashing mechanism for arbitrators; the admin decides forfeiture and its
+  recipient manually.
 
 The initial timeout defaults to seven days and is stored in escrow instance
 storage. `escrow.dispute_timeout_seconds()` reads the current value;

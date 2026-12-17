@@ -100,8 +100,10 @@ describe("friendlyError", () => {
     for (const input of unknowns) {
       expect(friendlyError(input)).toBe(UNKNOWN_ERROR_MESSAGE);
     }
-    expect(friendlyError(soroban(23), "escrow")).toBe(UNKNOWN_ERROR_MESSAGE);
-    expect(friendlyError(soroban(15), "dispute")).toBe(UNKNOWN_ERROR_MESSAGE);
+    expect(friendlyError(soroban(27), "escrow")).toBe(UNKNOWN_ERROR_MESSAGE);
+    expect(friendlyError(soroban(17), "dispute")).toBe(UNKNOWN_ERROR_MESSAGE);
+    expect(friendlyError(soroban(23), "escrow")).toContain("dispute bond");
+    expect(friendlyError(soroban(15), "dispute")).toContain("already on the panel");
     expect(friendlyError(soroban(11), "reputation")).toBe(UNKNOWN_ERROR_MESSAGE);
     expect(friendlyError(new Error("HostError: Error(Contract, #17)\n  at secret/path"), "escrow"))
       .toBe("You can create at most 20 milestones.");

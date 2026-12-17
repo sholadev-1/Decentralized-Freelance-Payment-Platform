@@ -44,6 +44,18 @@ vi.mock("../lib/api", () => ({
   createDispute: h.api.createDispute,
   linkDisputeId: h.api.linkDisputeId,
   submitRating: h.api.submitRating,
+  fetchJobByEscrow: vi.fn(async () => null),
+  fetchDisputeEconomics: vi.fn(async () => ({ bondAmount: "0", maxActiveDisputesPerAddress: 5 })),
+  fetchDisputeApprovals: vi.fn(),
+  fetchDisputeEvidence: vi.fn(async () => ({ evidence: [], pageInfo: { limit: 20, hasMore: false, nextCursor: null }, limits: {}, usage: {} })),
+  fetchDisputeEvidenceContent: vi.fn(),
+  addDisputeEvidence: vi.fn(),
+  fetchJobDeliverables: vi.fn(async () => []),
+  uploadDeliverable: vi.fn(),
+  fetchMessages: vi.fn(async () => []),
+  sendMessage: vi.fn(),
+  markMessagesRead: vi.fn(async () => 0),
+  fetchUnreadCounts: vi.fn(async () => ({ total: 0, byJob: [] })),
 }));
 vi.mock("react-router-dom", async () => {
   const actual = await vi.importActual("react-router-dom");

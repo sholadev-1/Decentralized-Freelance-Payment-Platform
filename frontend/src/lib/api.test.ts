@@ -771,17 +771,19 @@ describe("dispute evidence (#78)", () => {
   });
 
   it("fetches the evidence list with a bearer token", async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify([{ id: "evidence-1", note: "Signed brief" }]), {
-        status: 200,
-      }),
-    );
+    const page = {
+      evidence: [{ id: "evidence-1", note: "Signed brief" }],
+      pageInfo: { limit: 20, hasMore: false, nextCursor: null },
+      limits: { maxItems: 30, maxItemBytes: 10, maxTotalBytes: 100 },
+      usage: { items: 1, totalBytes: 0 },
+    };
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(page), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
     const list = await fetchDisputeEvidence("dispute-1", "jwt-1");
 
-    expect(list).toHaveLength(1);
-    expect(list[0].note).toBe("Signed brief");
+    expect(list.evidence).toHaveLength(1);
+    expect(list.evidence[0].note).toBe("Signed brief");
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toContain("/api/disputes/dispute-1/evidence");
     expect(init.method).toBeUndefined();
@@ -789,11 +791,12 @@ describe("dispute evidence (#78)", () => {
   });
 
   it("posts a note or attachment and returns the recorded row", async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify({ id: "evidence-1", note: "Signed brief" }), {
-        status: 201,
-      }),
-    );
+    const body = {
+      evidence: { id: "evidence-1", note: "Signed brief" },
+      usage: { items: 1, totalBytes: 0 },
+      limits: { maxItems: 30, maxItemBytes: 10, maxTotalBytes: 100 },
+    };
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(body), { status: 201 }));
     vi.stubGlobal("fetch", fetchMock);
 
     const created = await addDisputeEvidence(
@@ -802,7 +805,7 @@ describe("dispute evidence (#78)", () => {
       "jwt-1",
     );
 
-    expect(created.id).toBe("evidence-1");
+    expect(created.evidence.id).toBe("evidence-1");
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toContain("/api/disputes/dispute-1/evidence");
     expect(init.method).toBe("POST");

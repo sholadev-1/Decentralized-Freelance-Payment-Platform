@@ -380,6 +380,23 @@ main().catch(console.error);
 
 ---
 
+## Dispute Evidence, Approvals, and Economics
+
+### Evidence (`#517`)
+`POST /api/disputes/:id/evidence` accepts `{ note?, fileName?, fileUrl?, fileSize?, fileType? }` while the dispute is `RAISED`. Per-dispute quotas are **30 items**, **2 MiB per item**, and **20 MiB aggregate attachment bytes**. Quota violations return `413 EVIDENCE_ITEM_TOO_LARGE` for one oversized item, `409 EVIDENCE_COUNT_LIMIT` for the 30-item cap, and `409 EVIDENCE_BYTES_LIMIT` for aggregate bytes; invalid input returns `400 VALIDATION_ERROR`; a closed dispute returns `409`. Evidence is append-only (no edit/delete). Responses use `{ evidence, usage: { items, totalBytes }, limits }`.
+
+List evidence with `GET /api/disputes/:id/evidence?limit=20&cursor=...` (max limit 50). The response is `{ evidence, pageInfo: { limit, hasMore, nextCursor }, limits, usage }`, oldest first. Inline `data:` URLs are stripped: each item carries metadata, a SHA-256 `checksum`, and `hasInlineContent`; fetch bytes for one inline item from `GET /api/disputes/:id/evidence/:evidenceId/content` (same authorization as listing). `userId`/panel authorization failures return `403`.
+
+### Approvals and live panel (`#518`, `#519`)
+`GET /api/disputes/:id/approvals` returns `{ disputeId, onChainId, panelVersion, threshold, panel, approvals[] }`. Each approval includes `panelVersion`, `arbitrator`, `clientShare`, `freelancerShare`, `txHash`, `ledger`, `eventId`, `approvedAt`, and `validForActivePanel` (true only for the current panel version). If the dispute contract cannot be read, the route returns `502 PANEL_READ_FAILED` — clients must show an error/retry state and must not assume an empty panel or threshold of 1.
+
+### Dispute economics (`#520`)
+`GET /api/disputes/economics` reads `escrow.dispute_bond()` and `escrow.max_active_disputes()` and returns `{ bondAmount, maxActiveDisputesPerAddress, asset }`. `bondAmount` is in token base units; `0` disables the bond, and `maxActiveDisputesPerAddress === 0` disables the limit. On RPC failure it returns `502 ESCROW_ECONOMICS_READ_FAILED`.
+
+When opening a dispute, the initiator must hold at least `bondAmount` of the escrow token (and have approved the escrow contract to transfer it). The bond is refunded on resolution or `reclaim_after_dispute_timeout`; an admin can instead forfeit it to a recipient while the escrow is `Disputed`. Opening more concurrent disputes than the limit returns contract error `24` (`DisputeLimitReached`); insufficient bond returns error `23` (`InsufficientDisputeBond`). Error 25 (`InvalidDisputeBond`) and 26 (`NoDisputeBond`) apply to admin configuration/forfeiture.
+
+---
+
 ## Best Practices & Operational Checklist
 
 1. **Verify Contract IDs:** Ensure backend environment variables `ESCROW_CONTRACT_ID`, `DISPUTE_CONTRACT_ID`, and `REPUTATION_CONTRACT_ID` match the active deployment in `deployments/testnet.json`.

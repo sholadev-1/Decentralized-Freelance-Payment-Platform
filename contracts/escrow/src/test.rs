@@ -2163,6 +2163,235 @@ fn create_rejects_milestone_maps_whose_keys_are_not_sorted() {
 }
 
 // ---------------------------------------------------------------------------
+// Dispute bonds and anti-griefing limits (#520)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dispute_bond_and_limit_config_views_and_events() {
+    let f = fixture();
+    let admin = Address::generate(&f.env);
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+
+    assert_eq!(f.c().dispute_bond(), 0);
+    assert_eq!(f.c().max_active_disputes(), 5);
+
+    f.c().set_dispute_bond(&250);
+    let data = event_data(&f.env, "dispute_bond_updated");
+    let decoded_admin: Address = event_topic1(&f.env, "dispute_bond_updated");
+    let old_bond: i128 = field(&f.env, &data, "old_bond");
+    let new_bond: i128 = field(&f.env, &data, "new_bond");
+    assert_eq!(decoded_admin, admin);
+    assert_eq!(old_bond, 0);
+    assert_eq!(new_bond, 250);
+    assert_eq!(f.c().dispute_bond(), 250);
+
+    f.c().set_max_active_disputes(&2);
+    let data = event_data(&f.env, "dispute_limit_updated");
+    let old_limit: u32 = field(&f.env, &data, "old_limit");
+    let new_limit: u32 = field(&f.env, &data, "new_limit");
+    assert_eq!(old_limit, 5);
+    assert_eq!(new_limit, 2);
+    assert_eq!(f.c().max_active_disputes(), 2);
+
+    f.c().set_max_active_disputes(&0);
+    assert_eq!(f.c().max_active_disputes(), 0);
+
+    let res = f.c().try_set_dispute_bond(&-1);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidDisputeBond))));
+    assert_eq!(f.c().dispute_bond(), 250);
+}
+
+#[test]
+fn open_dispute_escrows_bond_and_resolve_refunds_it() {
+    let f = fixture();
+    let admin = Address::generate(&f.env);
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    f.c().set_dispute_bond(&250);
+
+    let id = f.funded(&[1_000]);
+    let start_client = f.balance(&f.client);
+    f.c().open_dispute(&id, &f.client);
+    let data = event_data(&f.env, "dispute_opened");
+    let initiator: Address = field(&f.env, &data, "initiator");
+    let bond_amount: i128 = field(&f.env, &data, "bond_amount");
+    assert_eq!(initiator, f.client);
+    assert_eq!(bond_amount, 250);
+
+    // The bond moved into escrow alongside the frozen milestone funds.
+    assert_eq!(f.balance(&f.client), start_client - 250);
+    assert_eq!(f.balance(&f.escrow), 1_250);
+    assert_eq!(f.c().get_dispute_bond(&id), 250);
+    assert_eq!(f.c().active_dispute_count(&f.client), 1);
+
+    f.c().resolve(&id, &400, &600);
+    let data = event_data(&f.env, "dispute_bond_refunded");
+    let refund_initiator: Address = field(&f.env, &data, "initiator");
+    let refund_amount: i128 = field(&f.env, &data, "amount");
+    assert_eq!(refund_initiator, f.client);
+    assert_eq!(refund_amount, 250);
+
+    assert_eq!(f.balance(&f.client), start_client + 400);
+    assert_eq!(f.balance(&f.freelancer), 600);
+    assert_eq!(f.balance(&f.escrow), 0, "shares plus bond drained");
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Completed);
+    assert_eq!(f.c().get_dispute_bond(&id), 0);
+    assert_eq!(f.c().active_dispute_count(&f.client), 0);
+}
+
+#[test]
+fn open_dispute_rejects_insufficient_bond_without_changing_state() {
+    let f = fixture();
+    let admin = Address::generate(&f.env);
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    f.c().set_dispute_bond(&20_000);
+
+    let id = f.funded(&[1_000]);
+    let res = f.c().try_open_dispute(&id, &f.client);
+    assert!(matches!(res, Err(Ok(EscrowError::InsufficientDisputeBond))));
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Active);
+    assert_eq!(f.c().active_dispute_count(&f.client), 0);
+    assert_eq!(f.c().get_dispute_bond(&id), 0);
+    assert_eq!(f.balance(&f.escrow), 1_000);
+}
+
+#[test]
+fn active_dispute_limit_blocks_open_and_releases_on_resolution() {
+    let f = fixture();
+    let admin = Address::generate(&f.env);
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    f.c().set_dispute_bond(&0);
+    f.c().set_max_active_disputes(&2);
+
+    let a = f.funded(&[1_000]);
+    let b = f.funded(&[1_000]);
+    let c = f.funded(&[1_000]);
+
+    f.c().open_dispute(&a, &f.client);
+    f.c().open_dispute(&b, &f.client);
+    assert_eq!(f.c().active_dispute_count(&f.client), 2);
+
+    let res = f.c().try_open_dispute(&c, &f.client);
+    assert!(matches!(res, Err(Ok(EscrowError::DisputeLimitReached))));
+    assert_eq!(f.c().get(&c).status, EscrowStatus::Active);
+
+    f.c().resolve(&a, &1_000, &0);
+    assert_eq!(f.c().active_dispute_count(&f.client), 1);
+    f.c().open_dispute(&c, &f.client);
+    assert_eq!(f.c().active_dispute_count(&f.client), 2);
+
+    // Zero disables the limit entirely.
+    f.c().set_max_active_disputes(&0);
+    let d = f.funded(&[1_000]);
+    f.c().open_dispute(&d, &f.client);
+    assert_eq!(f.c().active_dispute_count(&f.client), 3);
+}
+
+#[test]
+fn timeout_refunds_bond_to_initiator_and_releases_active_count() {
+    let f = fixture();
+    let admin = Address::generate(&f.env);
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    f.c().set_dispute_bond(&200);
+    StellarAssetClient::new(&f.env, &f.token).mint(&f.freelancer, &200);
+
+    let id = f.funded(&[1_000]);
+    let client_start = f.balance(&f.client);
+    let freelancer_start = f.balance(&f.freelancer);
+    f.c().open_dispute(&id, &f.freelancer);
+    assert_eq!(f.balance(&f.freelancer), freelancer_start - 200);
+    assert_eq!(f.c().active_dispute_count(&f.freelancer), 1);
+
+    let deadline = f.c().dispute_deadline(&id);
+    let res = f.c().try_reclaim_after_dispute_timeout(&id);
+    assert!(matches!(
+        res,
+        Err(Ok(EscrowError::DisputeTimeoutNotReached))
+    ));
+    f.env.ledger().set_timestamp(deadline + 1);
+    f.c().reclaim_after_dispute_timeout(&id);
+    let data = event_data(&f.env, "dispute_bond_refunded");
+    let initiator: Address = field(&f.env, &data, "initiator");
+    assert_eq!(initiator, f.freelancer);
+
+    assert_eq!(f.balance(&f.client), client_start + 1_000);
+    assert_eq!(f.balance(&f.freelancer), freelancer_start);
+    assert_eq!(f.balance(&f.escrow), 0, "refund plus bond drained");
+    assert_eq!(f.c().active_dispute_count(&f.freelancer), 0);
+    assert_eq!(f.c().get_dispute_bond(&id), 0);
+}
+
+#[test]
+fn forfeited_bond_is_distributed_once_and_not_refunded_on_resolve() {
+    let f = fixture();
+    let admin = Address::generate(&f.env);
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    f.c().set_dispute_bond(&250);
+
+    let id = f.funded(&[1_000]);
+    let client_start = f.balance(&f.client);
+    let recipient = Address::generate(&f.env);
+    f.c().open_dispute(&id, &f.client);
+
+    // Only the configured dispute contract can resolve, but the bond can be
+    // forfeited by the admin while the escrow is Disputed.
+    f.c().forfeit_dispute_bond(&id, &recipient);
+    let data = event_data(&f.env, "dispute_bond_forfeited");
+    let forwarded: Address = field(&f.env, &data, "recipient");
+    let amount: i128 = field(&f.env, &data, "amount");
+    assert_eq!(forwarded, recipient);
+    assert_eq!(amount, 250);
+    assert_eq!(f.balance(&recipient), 250);
+    assert_eq!(f.c().get_dispute_bond(&id), 0);
+
+    let again = f.c().try_forfeit_dispute_bond(&id, &recipient);
+    assert!(matches!(again, Err(Ok(EscrowError::NoDisputeBond))));
+
+    f.c().resolve(&id, &500, &500);
+    assert_eq!(f.balance(&f.client), client_start - 250 + 500);
+    assert_eq!(f.balance(&f.freelancer), 500);
+    assert_eq!(f.balance(&recipient), 250);
+    assert_eq!(f.balance(&f.escrow), 0, "no bond left to pay twice");
+    assert_eq!(f.c().active_dispute_count(&f.client), 0);
+    assert!(!event_exists(&f.env, "dispute_bond_refunded"));
+}
+
+#[test]
+fn forfeit_requires_disputed_escrow_and_bond() {
+    let f = fixture();
+    let admin = Address::generate(&f.env);
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    let recipient = Address::generate(&f.env);
+
+    let active = f.funded(&[1_000]);
+    let res = f.c().try_forfeit_dispute_bond(&active, &recipient);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+
+    // A disputed escrow opened with no bond has nothing to forfeit.
+    f.c().open_dispute(&active, &f.client);
+    let res = f.c().try_forfeit_dispute_bond(&active, &recipient);
+    assert!(matches!(res, Err(Ok(EscrowError::NoDisputeBond))));
+    assert_eq!(f.balance(&recipient), 0);
+}
+
+#[test]
+fn dispute_bond_views_require_init() {
+    let f = fixture();
+    let res = f.c().try_dispute_bond();
+    assert!(matches!(res, Err(Ok(EscrowError::NotInitialized))));
+    let res = f.c().try_max_active_disputes();
+    assert!(matches!(res, Err(Ok(EscrowError::NotInitialized))));
+    let res = f.c().try_active_dispute_count(&f.client);
+    assert!(matches!(res, Err(Ok(EscrowError::NotInitialized))));
+}
+
+// ---------------------------------------------------------------------------
 // Gas and Resource Profiling Benchmarks (issue #380)
 // ---------------------------------------------------------------------------
 

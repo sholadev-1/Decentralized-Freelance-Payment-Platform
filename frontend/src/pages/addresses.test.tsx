@@ -62,6 +62,13 @@ vi.mock("../lib/api", () => ({
   sendMessage: vi.fn(),
   markMessagesRead: vi.fn(async () => 0),
   fetchUnreadCounts: vi.fn(async () => ({ total: 0, byJob: [] })),
+  fetchJobByEscrow: vi.fn(async () => null),
+  fetchJobDeliverables: vi.fn(async () => []),
+  fetchDisputeEconomics: vi.fn(async () => ({ bondAmount: "0", maxActiveDisputesPerAddress: 5 })),
+  fetchDisputeApprovals: vi.fn(),
+  fetchDisputeEvidence: vi.fn(async () => ({ evidence: [], pageInfo: { limit: 20, hasMore: false, nextCursor: null }, limits: {}, usage: {} })),
+  fetchDisputeEvidenceContent: vi.fn(),
+  addDisputeEvidence: vi.fn(),
 }));
 
 import Dashboard from "./Dashboard";
