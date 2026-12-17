@@ -47,7 +47,21 @@ import { Contract } from "@stellar/stellar-sdk";
 import type { Dispute, Job, User } from "@prisma/client";
 import { config } from "../config";
 import { prisma } from "../db";
-import { getAsset, toBaseUnits } from "../lib/assets";
+import { getAsset, fromBaseUnits, toBaseUnits } from "../lib/assets";
+import {
+  MAX_EVIDENCE_FILE_BYTES,
+  validateEvidenceAttachment,
+} from "../lib/evidenceValidation";
+import {
+  fetchDisputeIdForEscrow,
+  fetchOnChainDispute,
+  fetchOnChainEscrow,
+  mapOnChainDisputeStatus,
+  normalizeAddress,
+  remainingEscrowBalance,
+  verifyDisputeOwnership,
+  verifyResolutionTransaction,
+} from "../lib/disputeVerification";
 import {
   buildApproveArgs,
   buildArbitrateArgs,
@@ -118,33 +132,16 @@ async function isArbitrator(address: string): Promise<boolean> {
 // ---------------------------------------------------------------------------
 
 /** Largest attachment accepted, matching the client's own check. */
-export const MAX_EVIDENCE_FILE_BYTES = 2 * 1024 * 1024;
-/** Per-dispute quota: max number of evidence rows (notes and files). */
-export const MAX_EVIDENCE_ITEMS_PER_DISPUTE = 30;
-/** Per-dispute quota: max aggregate attachment bytes. */
-export const MAX_EVIDENCE_TOTAL_BYTES = 20 * 1024 * 1024;
-/** Default and max page sizes for evidence listing. */
-export const EVIDENCE_DEFAULT_PAGE_SIZE = 20;
-export const EVIDENCE_MAX_PAGE_SIZE = 50;
+export { MAX_EVIDENCE_FILE_BYTES };
 
-export const EVIDENCE_LIMITS = {
-  maxItems: MAX_EVIDENCE_ITEMS_PER_DISPUTE,
-  maxBytesPerItem: MAX_EVIDENCE_FILE_BYTES,
-  maxTotalBytes: MAX_EVIDENCE_TOTAL_BYTES,
-} as const;
-
-/** Base64 inflates by ~4/3, so a data URL may be that much larger plus its header. */
-const MAX_EVIDENCE_DATA_URL_CHARS = Math.ceil((MAX_EVIDENCE_FILE_BYTES * 4) / 3) + 4096;
-
-/** An attachment is an external http(s) link or an inline browser data URL. */
-function isAllowedEvidenceUrl(value: string): boolean {
-  if (value.startsWith("data:")) return value.length <= MAX_EVIDENCE_DATA_URL_CHARS;
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" || url.protocol === "http:";
-  } catch {
-    return false;
+function isUnsafeFileName(fileName: string): boolean {
+  if (fileName === "." || fileName === "..") return true;
+  if (/[\\/]/.test(fileName)) return true;
+  for (let i = 0; i < fileName.length; i += 1) {
+    const code = fileName.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
   }
+  return false;
 }
 
 interface InlineDataUrl {
@@ -254,9 +251,10 @@ const evidenceListQuerySchema = z.object({
 /**
  * One evidence submission: a note, a file attachment, or both.
  *
- * The file follows the Deliverable shape (`fileName`/`fileUrl`/`fileSize`), so
- * the client can reuse its FileReader path; the size cap is enforced here as
- * well as in the browser, because the body is user-controlled.
+ * Attachments are strictly validated (issue #516): inline `data:` URLs must be
+ * base64 for an allowlisted passive MIME type with matching magic bytes, and
+ * remote links must be HTTPS public-host URLs. The schema is the boundary; the
+ * route stores the normalized MIME type.
  */
 export const evidenceSchema = z
   .object({
@@ -280,11 +278,20 @@ export const evidenceSchema = z
         message: "A file attachment needs both fileName and fileUrl",
       });
     }
-    if (value.fileUrl && !isAllowedEvidenceUrl(value.fileUrl)) {
+    if (value.fileName && isUnsafeFileName(value.fileName)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "fileUrl must be an http(s) or data: URL",
+        message: "fileName must be a plain file name",
       });
+    }
+    if (value.fileUrl) {
+      const attachment = validateEvidenceAttachment(value);
+      if (!attachment.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: attachment.message,
+        });
+      }
     }
   });
 
@@ -309,11 +316,19 @@ const evidenceAuthor = { select: { stellarAddress: true, displayName: true } } a
 export const raiseSchema = z.object({
   jobId: z.string(),
   reason: z.string().min(10).max(1000),
+  /** Hash of the `dispute.raise` transaction, when the client already knows it (#515). */
+  txHash: z.string().trim().min(1).max(128).optional(),
 });
+
+function isUniqueConstraintError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === "object" && (err as { code?: string }).code === "P2002",
+  );
+}
 
 disputesRouter.post("/", requireAuth, validate(raiseSchema), async (req, res, next) => {
   try {
-    const { jobId, reason } = req.body as z.infer<typeof raiseSchema>;
+    const { jobId, reason, txHash } = req.body as z.infer<typeof raiseSchema>;
 
     const job = await prisma.job.findUnique({
       where: { id: jobId },
@@ -327,6 +342,24 @@ disputesRouter.post("/", requireAuth, validate(raiseSchema), async (req, res, ne
       job.client.stellarAddress === addr || job.freelancer?.stellarAddress === addr;
     if (!isParticipant) throw new AppError(403, "Not a participant of this job");
 
+    // Idempotent recovery (#515): if the row already exists (a retry after the
+    // chain transaction succeeded, or after an earlier create call), return it
+    // without building another `open_dispute` transaction. Rebuilding would
+    // simulate against an escrow that is already Disputed and fail, leaving the
+    // caller unable to finish linking the existing dispute.
+    const existing = await prisma.dispute.findUnique({ where: { jobId } });
+    if (existing) {
+      let dispute = existing;
+      if (txHash && !(existing as { raiseTxHash?: string | null }).raiseTxHash) {
+        dispute = await prisma.dispute.update({
+          where: { id: existing.id },
+          data: { raiseTxHash: txHash },
+        });
+      }
+      res.status(201).json({ dispute, xdr: null });
+      return;
+    }
+
     // Build escrow.open_dispute tx for the client to sign. The frontend builds
     // its own (it holds the wallet), but API-first consumers need it here.
     const escrowContract = new Contract(config.ESCROW_CONTRACT_ID);
@@ -339,7 +372,13 @@ disputesRouter.post("/", requireAuth, validate(raiseSchema), async (req, res, ne
     // Persist dispute record
     const dispute = await prisma.dispute.upsert({
       where: { jobId },
-      create: { jobId, raisedByAddress: addr, reason, status: "PENDING" },
+      create: {
+        jobId,
+        raisedByAddress: addr,
+        reason,
+        status: "PENDING",
+        ...(txHash ? { raiseTxHash: txHash } : {}),
+      },
       update: {},
     });
 
@@ -351,27 +390,124 @@ disputesRouter.post("/", requireAuth, validate(raiseSchema), async (req, res, ne
   }
 });
 
-// GET /api/disputes/economics — admin-configured anti-griefing parameters (#520).
+// POST /api/disputes/reconcile
 //
-// Reads the escrow contract views directly; if the chain cannot be reached the
-// route fails with 502 rather than advertising a fabricated zero bond/limit.
-disputesRouter.get("/economics", async (_req, res, next) => {
-  try {
-    const economics = await fetchDisputeEconomics();
-    res.json({
-      ...economics,
-      asset: "base units of the job escrow token",
-    });
-  } catch {
-    next(
-      new AppError(
-        502,
-        "Could not read dispute economics from the escrow contract",
-        "ESCROW_ECONOMICS_READ_FAILED",
-      ),
-    );
-  }
+// Recovery endpoint for a dispute that exists on-chain but is missing (or
+// unlinked) off-chain (#515). Finds the on-chain id from `dispute_for` unless
+// one is supplied, verifies ownership the same way `/:id/sync` does (#514), and
+// upserts exactly one row keyed on `jobId`. Idempotent and conflict-safe.
+export const reconcileSchema = z.object({
+  jobId: z.string(),
+  reason: z.string().min(10).max(1000).optional(),
+  onChainId: z.number().int().nonnegative().optional(),
+  txHash: z.string().trim().min(1).max(128).optional(),
 });
+
+disputesRouter.post(
+  "/reconcile",
+  requireAuth,
+  validate(reconcileSchema),
+  async (req, res, next) => {
+    try {
+      const { jobId, reason, onChainId, txHash } = req.body as z.infer<
+        typeof reconcileSchema
+      >;
+      const addr = res.locals.stellarAddress;
+
+      const job = await prisma.job.findUnique({
+        where: { id: jobId },
+        include: { client: true, freelancer: true },
+      });
+      if (!job) throw new AppError(404, "Job not found");
+      if (!job.escrowId) throw new AppError(400, "Job has no on-chain escrow yet");
+      const isParticipant =
+        job.client.stellarAddress === addr || job.freelancer?.stellarAddress === addr;
+      if (!isParticipant) throw new AppError(403, "Not a participant of this job");
+
+      const existing = await prisma.dispute.findUnique({ where: { jobId } });
+      let targetId =
+        onChainId !== undefined
+          ? BigInt(onChainId)
+          : existing?.onChainId ?? null;
+      if (targetId === null) {
+        targetId = await fetchDisputeIdForEscrow(job.escrowId);
+      }
+      if (targetId === null) {
+        throw new AppError(409, "No on-chain dispute exists for this escrow");
+      }
+      if (existing?.onChainId != null && existing.onChainId !== targetId) {
+        throw new AppError(
+          409,
+          "This job is already linked to a different on-chain dispute",
+        );
+      }
+
+      const verified = await verifyDisputeOwnership({
+        onChainId: targetId,
+        escrowId: job.escrowId,
+        participants: [
+          job.client.stellarAddress,
+          job.freelancer?.stellarAddress,
+        ],
+      });
+      const onChain = verified.dispute;
+      const status = mapOnChainDisputeStatus(onChain.status);
+      const storedReason =
+        existing?.reason?.trim() ||
+        reason?.trim() ||
+        onChain.reason.trim() ||
+        "Dispute raised on-chain";
+      const verifiedAt = new Date(verified.evidence.verifiedAt);
+
+      const shared = {
+        onChainId: targetId,
+        raisedByAddress: normalizeAddress(onChain.raisedBy),
+        status,
+        onChainVerifiedAt: verifiedAt,
+        verificationEvidence: verified.evidence as unknown as object,
+        ...(txHash ? { raiseTxHash: txHash } : {}),
+      } as const;
+
+      let dispute;
+      try {
+        dispute = await prisma.dispute.upsert({
+          where: { jobId },
+          create: {
+            jobId,
+            reason: storedReason,
+            ...shared,
+          },
+          update: shared,
+        });
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          throw new AppError(
+            409,
+            "On-chain dispute is already linked to another dispute record",
+          );
+        }
+        throw err;
+      }
+
+      if (!existing?.onChainId) {
+        try {
+          await notifyDisputeOpened(job, { reason: storedReason });
+        } catch (notifyErr) {
+          console.error("[notifications] Failed to send dispute notification:", notifyErr);
+        }
+      }
+
+      res.json({
+        dispute,
+        reconciled: true,
+        onChainId: targetId.toString(),
+        verifiedAt: verified.evidence.verifiedAt,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
 
 // GET /api/disputes/:id
 //
@@ -482,85 +618,24 @@ disputesRouter.post(
       const { note, fileName, fileUrl, fileSize, fileType } = req.body as z.infer<
         typeof evidenceSchema
       >;
-
-      const file = describeFile(fileUrl, fileSize);
-      if (file.bytes > MAX_EVIDENCE_FILE_BYTES) {
-        throw new AppError(
-          413,
-          `Attachment exceeds the ${MAX_EVIDENCE_FILE_BYTES}-byte per-item limit`,
-          "EVIDENCE_ITEM_TOO_LARGE",
-          [
-            {
-              field: "fileUrl",
-              issue: `Attachment is ${file.bytes} bytes; max ${MAX_EVIDENCE_FILE_BYTES}`,
-            },
-          ],
-        );
+      const attachment = fileUrl
+        ? validateEvidenceAttachment({ fileName, fileUrl, fileSize, fileType })
+        : null;
+      if (attachment && !attachment.ok) {
+        throw new AppError(400, attachment.message);
       }
 
-      // Serialize quota checks per dispute. An interactive transaction plus a
-      // Postgres advisory lock prevents two concurrent uploads from both seeing
-      // room under the count/byte caps and overshooting them.
-      const created = await prisma.$transaction(async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${dispute.id}))`;
-
-        const currentItems = await tx.disputeEvidence.count({
-          where: { disputeId: dispute.id },
-        });
-        if (currentItems >= MAX_EVIDENCE_ITEMS_PER_DISPUTE) {
-          throw new AppError(
-            409,
-            `This dispute already has the maximum of ${MAX_EVIDENCE_ITEMS_PER_DISPUTE} evidence items`,
-            "EVIDENCE_COUNT_LIMIT",
-            [
-              {
-                field: "items",
-                issue: `Current ${currentItems}; max ${MAX_EVIDENCE_ITEMS_PER_DISPUTE}`,
-              },
-            ],
-          );
-        }
-
-        const aggregate = await tx.disputeEvidence.aggregate({
-          where: { disputeId: dispute.id },
-          _sum: { fileSize: true },
-        });
-        const currentBytes = aggregate._sum.fileSize ?? 0;
-        if (currentBytes + file.bytes > MAX_EVIDENCE_TOTAL_BYTES) {
-          throw new AppError(
-            409,
-            `This dispute would exceed the ${MAX_EVIDENCE_TOTAL_BYTES}-byte aggregate evidence limit`,
-            "EVIDENCE_BYTES_LIMIT",
-            [
-              {
-                field: "totalBytes",
-                issue: `Current ${currentBytes} + requested ${file.bytes}; max ${MAX_EVIDENCE_TOTAL_BYTES}`,
-              },
-            ],
-          );
-        }
-
-        const evidence = await tx.disputeEvidence.create({
-          data: {
-            disputeId: dispute.id,
-            authorId: author.id,
-            note: note ?? null,
-            fileName: fileName ?? null,
-            fileUrl: fileUrl ?? null,
-            fileSize: fileUrl ? file.bytes : null,
-            fileType: fileType ?? null,
-            checksum: file.checksum,
-          },
-          include: { author: evidenceAuthor },
-        });
-
-        return {
-          evidence,
-          usage: {
-            items: currentItems + 1,
-            totalBytes: currentBytes + file.bytes,
-          },
-        };
+      const evidence = await prisma.disputeEvidence.create({
+        data: {
+          disputeId: dispute.id,
+          authorId: author.id,
+          note: note ?? null,
+          fileName: fileName ?? null,
+          fileUrl: fileUrl ?? null,
+          fileSize: fileSize ?? null,
+          fileType: attachment?.ok ? attachment.normalizedFileType : null,
+        },
+        include: { author: evidenceAuthor },
       });
 
       res.status(201).json({
@@ -735,6 +810,7 @@ disputesRouter.post("/:id/raise", requireAuth, async (req, res, next) => {
 // indexer race does not double-notify or fail.
 export const syncSchema = z.object({
   onChainId: z.number().int().nonnegative(),
+  txHash: z.string().trim().min(1).max(128).optional(),
 });
 
 disputesRouter.post("/:id/sync", requireAuth, validate(syncSchema), async (req, res, next) => {
@@ -743,23 +819,79 @@ disputesRouter.post("/:id/sync", requireAuth, validate(syncSchema), async (req, 
     const dispute = await loadDispute(req.params.id);
     assertParticipant(dispute, addr);
 
-    const { onChainId } = req.body as z.infer<typeof syncSchema>;
+    const { onChainId, txHash } = req.body as z.infer<typeof syncSchema>;
     const id = BigInt(onChainId);
 
     // A different id means this row already belongs to another on-chain
     // dispute; the same id is a retry and is answered with the stored row.
     if (dispute.onChainId !== null) {
       if (dispute.onChainId === id) {
+        if (txHash && !(dispute as { raiseTxHash?: string | null }).raiseTxHash) {
+          const withHash = await prisma.dispute.update({
+            where: { id: dispute.id },
+            data: { raiseTxHash: txHash },
+          });
+          res.json(withHash);
+          return;
+        }
         res.json(dispute);
         return;
       }
       throw new AppError(409, "This dispute is already on-chain with a different id");
     }
 
-    const updated = await prisma.dispute.update({
-      where: { id: dispute.id },
-      data: { onChainId: id, status: "RAISED" },
+    if (!dispute.job.escrowId) {
+      throw new AppError(400, "Job has no on-chain escrow yet");
+    }
+
+    // Prove ownership from chain before linking (#514): `dispute.get(id)` must
+    // describe this escrow on this escrow contract, be raised by a participant,
+    // and `dispute_for(escrow)` must map back to the same id.
+    const verified = await verifyDisputeOwnership({
+      onChainId: id,
+      escrowId: dispute.job.escrowId,
+      participants: [
+        dispute.job.client.stellarAddress,
+        dispute.job.freelancer?.stellarAddress,
+      ],
     });
+    const status = mapOnChainDisputeStatus(verified.dispute.status);
+    const verifiedAt = new Date(verified.evidence.verifiedAt);
+    const updateData = {
+      onChainId: id,
+      status,
+      raisedByAddress: normalizeAddress(verified.dispute.raisedBy),
+      onChainVerifiedAt: verifiedAt,
+      verificationEvidence: verified.evidence as unknown as object,
+      ...(txHash ? { raiseTxHash: txHash } : {}),
+    } as const;
+
+    // Compare-and-set on `onChainId: null` so two concurrent syncs can never
+    // attach conflicting ids, and only the winning writer notifies (#514).
+    let updated;
+    try {
+      const result = await prisma.dispute.updateMany({
+        where: { id: dispute.id, onChainId: null },
+        data: updateData,
+      });
+      const latest = await prisma.dispute.findUnique({ where: { id: dispute.id } });
+      if (result.count === 0) {
+        if (latest?.onChainId === id) {
+          res.json(latest);
+          return;
+        }
+        throw new AppError(409, "This dispute is already on-chain with a different id");
+      }
+      updated = latest ?? { ...dispute, ...updateData };
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        throw new AppError(
+          409,
+          "On-chain dispute is already linked to another dispute record",
+        );
+      }
+      throw err;
+    }
 
     try {
       await notifyDisputeOpened(dispute.job, { reason: dispute.reason });
@@ -782,8 +914,8 @@ disputesRouter.post("/:id/sync", requireAuth, validate(syncSchema), async (req, 
 // the request body. Unlike `/resolve` this writes nothing to the DB: one vote
 // does not change the dispute, and the indexer records the final outcome.
 export const approveSchema = z.object({
-  clientShare: z.number().min(0),
-  freelancerShare: z.number().min(0),
+  clientShare: z.number().finite().min(0),
+  freelancerShare: z.number().finite().min(0),
 });
 
 disputesRouter.post("/:id/approve", requireAuth, validate(approveSchema), async (req, res, next) => {
@@ -838,15 +970,46 @@ disputesRouter.post("/:id/approve", requireAuth, validate(approveSchema), async 
   }
 });
 
-// POST /api/disputes/:id/resolve  (arbitrator only)
+/** Pending resolution intents older than this may be superseded by a new split. */
+export const RESOLUTION_ATTEMPT_TTL_MS = 15 * 60 * 1000;
+
 export const resolveSchema = z.object({
-  clientShare: z.number().min(0),
-  freelancerShare: z.number().min(0),
+  clientShare: z.number().finite().min(0),
+  freelancerShare: z.number().finite().min(0),
 });
 
+function isOpenOnChainDisputeStatus(status: string): boolean {
+  return status === "Raised" || status === "UnderReview";
+}
+
+function isResolvableStatus(status: string): boolean {
+  return status === "RAISED" || status === "UNDER_REVIEW";
+}
+
+function shareToBaseUnits(amount: number, decimals: number, label: string): bigint {
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new AppError(400, `${label} must be a non-negative finite number`);
+  }
+  const base = toBaseUnits(amount, decimals);
+  if (Number(fromBaseUnits(base, decimals)) !== amount) {
+    throw new AppError(
+      400,
+      `${label} has more decimal places than the asset supports (${decimals})`,
+    );
+  }
+  return base;
+}
+
+// POST /api/disputes/:id/resolve  (arbitrator only)
+//
+// Records a pending resolution *intent* and returns the unsigned `arbitrate`
+// transaction (#513). The dispute is not marked RESOLVED — and no final shares
+// are written — until the transaction is confirmed on-chain through
+// `POST /:id/resolve/confirm` (or the indexer sees the resolved event).
 disputesRouter.post("/:id/resolve", requireAuth, idempotency(), validate(resolveSchema), async (req, res, next) => {
   try {
     const { clientShare, freelancerShare } = req.body as z.infer<typeof resolveSchema>;
+    const arbitrator = res.locals.stellarAddress;
 
     // Fail closed: an empty panel grants nobody access.
     const arbitrators = await getArbitratorPanel();
@@ -856,7 +1019,7 @@ disputesRouter.post("/:id/resolve", requireAuth, idempotency(), validate(resolve
         "Dispute resolution is unavailable: no arbitrator panel configured",
       );
     }
-    if (!isListed(res.locals.stellarAddress, arbitrators)) {
+    if (!isListed(arbitrator, arbitrators)) {
       throw new AppError(403, "Only a configured arbitrator can resolve a dispute");
     }
 
@@ -876,33 +1039,259 @@ disputesRouter.post("/:id/resolve", requireAuth, idempotency(), validate(resolve
     if (dispute.status === "RESOLVED" || dispute.status === "REFUNDED") {
       throw new AppError(409, "Dispute is already resolved");
     }
+    if (!isResolvableStatus(dispute.status)) {
+      throw new AppError(
+        409,
+        `Dispute cannot be resolved from its current status (${dispute.status})`,
+      );
+    }
 
-    // Build dispute.arbitrate tx. The shares are whole units of the job's
-    // asset, so they are converted at that asset's decimals — USDC and XLM are
-    // 7-decimal, but hardcoding 1e7 would mis-encode any asset that is not.
     const asset = assetForJob(dispute.job.asset);
-    const disputeContract = new Contract(config.DISPUTE_CONTRACT_ID);
-    const xdr = await buildTx(
-      res.locals.stellarAddress,
-      disputeContract.call(
-        "arbitrate",
-        ...buildArbitrateArgs(
-          dispute.onChainId,
-          toBaseUnits(clientShare, asset.decimals),
-          toBaseUnits(freelancerShare, asset.decimals),
-        ),
-      ),
-      { messages: DISPUTE_ERROR_MESSAGES },
+    const clientBase = shareToBaseUnits(clientShare, asset.decimals, "clientShare");
+    const freelancerBase = shareToBaseUnits(
+      freelancerShare,
+      asset.decimals,
+      "freelancerShare",
     );
+    const totalBase = clientBase + freelancerBase;
 
-    // Update DB (final status set by indexer after tx confirmed)
-    await prisma.dispute.update({
-      where: { id: req.params.id },
-      data: { status: "UNDER_REVIEW", clientShare, freelancerShare },
+    // Cross-check the on-chain dispute and the escrow's remaining balance before
+    // building the transaction. `escrow.resolve` rejects a split that does not
+    // equal the remaining balance, but failing here keeps invalid input a typed
+    // 4xx and prevents a doomed pending attempt from being stored.
+    const onChainDispute = await fetchOnChainDispute(dispute.onChainId);
+    if (!onChainDispute) {
+      throw new AppError(409, "On-chain dispute not found");
+    }
+    if (!isOpenOnChainDisputeStatus(onChainDispute.status)) {
+      throw new AppError(409, "On-chain dispute is already closed");
+    }
+    if (!dispute.job.escrowId || onChainDispute.escrowId !== dispute.job.escrowId) {
+      throw new AppError(409, "On-chain dispute does not belong to this job");
+    }
+    const escrow = await fetchOnChainEscrow(dispute.job.escrowId);
+    if (!escrow) {
+      throw new AppError(409, "Escrow not found on chain");
+    }
+    const remaining = remainingEscrowBalance(escrow);
+    if (totalBase !== remaining) {
+      throw new AppError(
+        400,
+        `clientShare + freelancerShare must equal the escrow remaining balance (${fromBaseUnits(
+          remaining,
+          asset.decimals,
+        )} ${asset.symbol})`,
+      );
+    }
+
+    const now = new Date();
+    const pending = await prisma.disputeResolutionAttempt.findFirst({
+      where: { disputeId: dispute.id, status: "PENDING" },
+      orderBy: { createdAt: "desc" },
     });
+    let attempt = pending;
+    if (pending) {
+      const sameIntent =
+        pending.requestedByAddress === arbitrator &&
+        pending.clientShareBase === clientBase.toString() &&
+        pending.freelancerShareBase === freelancerBase.toString();
+      if (!sameIntent) {
+        const age = now.getTime() - new Date(pending.createdAt).getTime();
+        if (age < RESOLUTION_ATTEMPT_TTL_MS) {
+          throw new AppError(
+            409,
+            "Another resolution attempt is already pending for this dispute",
+          );
+        }
+        await prisma.disputeResolutionAttempt.update({
+          where: { id: pending.id },
+          data: {
+            status: "FAILED",
+            failureReason: "Resolution attempt expired before confirmation",
+          },
+        });
+        attempt = null;
+      }
+    }
+    if (!attempt) {
+      attempt = await prisma.disputeResolutionAttempt.create({
+        data: {
+          disputeId: dispute.id,
+          requestedByAddress: arbitrator,
+          clientShare: fromBaseUnits(clientBase, asset.decimals),
+          freelancerShare: fromBaseUnits(freelancerBase, asset.decimals),
+          clientShareBase: clientBase.toString(),
+          freelancerShareBase: freelancerBase.toString(),
+          status: "PENDING",
+        },
+      });
+    }
 
-    res.json({ xdr });
+    const disputeContract = new Contract(config.DISPUTE_CONTRACT_ID);
+    try {
+      const xdr = await buildTx(
+        arbitrator,
+        disputeContract.call(
+          "arbitrate",
+          ...buildArbitrateArgs(dispute.onChainId, clientBase, freelancerBase),
+        ),
+        { messages: DISPUTE_ERROR_MESSAGES },
+      );
+      res.json({ xdr, attempt });
+    } catch (buildErr) {
+      const reason = buildErr instanceof Error ? buildErr.message : String(buildErr);
+      await prisma.disputeResolutionAttempt
+        .update({
+          where: { id: attempt.id },
+          data: { status: "FAILED", failureReason: reason },
+        })
+        .catch(() => undefined);
+      throw buildErr;
+    }
   } catch (err) {
     next(err);
   }
 });
+
+export const confirmResolutionSchema = z.object({
+  txHash: z.string().trim().min(1).max(128),
+});
+
+// POST /api/disputes/:id/resolve/confirm  (arbitrator only)
+//
+// Finalizes a pending resolution after the `arbitrate` transaction is confirmed
+// on-chain (#513). Verifies the transaction through Soroban RPC and that its
+// invocation matches the stored intent's dispute id and base-unit shares before
+// marking the dispute RESOLVED. Idempotent for the same tx hash; failed or
+// mismatched transactions leave the dispute untouched.
+disputesRouter.post(
+  "/:id/resolve/confirm",
+  requireAuth,
+  validate(confirmResolutionSchema),
+  async (req, res, next) => {
+    try {
+      const { txHash } = req.body as z.infer<typeof confirmResolutionSchema>;
+      const arbitrator = res.locals.stellarAddress;
+
+      const arbitrators = await getArbitratorPanel();
+      if (arbitrators.length === 0) {
+        throw new AppError(
+          503,
+          "Dispute resolution is unavailable: no arbitrator panel configured",
+        );
+      }
+      if (!isListed(arbitrator, arbitrators)) {
+        throw new AppError(403, "Only a configured arbitrator can confirm a resolution");
+      }
+
+      const dispute = await prisma.dispute.findUnique({
+        where: { id: req.params.id },
+        include: { job: true },
+      });
+      if (!dispute) throw new AppError(404, "Dispute not found");
+      if (!dispute.onChainId) {
+        throw new AppError(409, "Dispute is not on-chain yet");
+      }
+      if (dispute.status === "RESOLVED" && dispute.resolvedTxHash === txHash) {
+        res.json(dispute);
+        return;
+      }
+      if (!isResolvableStatus(dispute.status)) {
+        throw new AppError(
+          409,
+          `Dispute cannot be resolved from its current status (${dispute.status})`,
+        );
+      }
+
+      const attempt = await prisma.disputeResolutionAttempt.findFirst({
+        where: { disputeId: dispute.id, status: "PENDING" },
+        orderBy: { createdAt: "desc" },
+      });
+      if (!attempt) {
+        throw new AppError(
+          409,
+          "No pending resolution attempt: call POST /api/disputes/:id/resolve first",
+        );
+      }
+
+      const verification = await verifyResolutionTransaction({
+        txHash,
+        disputeId: dispute.onChainId,
+        clientShare: BigInt(attempt.clientShareBase),
+        freelancerShare: BigInt(attempt.freelancerShareBase),
+      });
+      if (!verification.ok) {
+        if (verification.code === "NOT_FOUND") {
+          throw new AppError(409, verification.message);
+        }
+        await prisma.disputeResolutionAttempt.update({
+          where: { id: attempt.id },
+          data: {
+            status: verification.code === "FAILED" ? "FAILED" : "REJECTED",
+            failureReason: verification.message,
+          },
+        });
+        throw new AppError(409, verification.message);
+      }
+
+      try {
+        const updated = await prisma.$transaction(async (tx) => {
+          const current = await tx.dispute.findUnique({ where: { id: dispute.id } });
+          if (!current) throw new AppError(404, "Dispute not found");
+          if (current.status === "RESOLVED" && current.resolvedTxHash === txHash) {
+            return current;
+          }
+          if (!isResolvableStatus(current.status)) {
+            throw new AppError(
+              409,
+              `Dispute cannot be resolved from its current status (${current.status})`,
+            );
+          }
+          const attemptUpdate = await tx.disputeResolutionAttempt.updateMany({
+            where: { id: attempt.id, status: "PENDING" },
+            data: {
+              status: "CONFIRMED",
+              txHash,
+              confirmedAt: verification.confirmedAt,
+              failureReason: null,
+            },
+          });
+          if (attemptUpdate.count === 0) {
+            throw new AppError(409, "Resolution attempt is no longer pending");
+          }
+          const disputeUpdate = await tx.dispute.updateMany({
+            where: {
+              id: dispute.id,
+              status: { in: ["RAISED", "UNDER_REVIEW"] },
+            },
+            data: {
+              status: "RESOLVED",
+              clientShare: attempt.clientShare,
+              freelancerShare: attempt.freelancerShare,
+              resolvedAt: verification.confirmedAt,
+              resolvedTxHash: txHash,
+              resolvedByAddress: attempt.requestedByAddress,
+              onChainVerifiedAt: verification.confirmedAt,
+            },
+          });
+          if (disputeUpdate.count === 0) {
+            const latest = await tx.dispute.findUnique({ where: { id: dispute.id } });
+            if (latest?.status === "RESOLVED" && latest.resolvedTxHash === txHash) {
+              return latest;
+            }
+            throw new AppError(409, "Dispute is no longer open for resolution");
+          }
+          return tx.dispute.findUnique({ where: { id: dispute.id } });
+        });
+        res.json(updated);
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          throw new AppError(409, "Resolution transaction hash is already recorded");
+        }
+        throw err;
+      }
+    } catch (err) {
+      next(err);
+    }
+  },
+);

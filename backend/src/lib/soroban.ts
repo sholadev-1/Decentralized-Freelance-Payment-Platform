@@ -17,10 +17,13 @@
  */
 
 import {
+  Account,
   BASE_FEE,
+  Contract,
   Networks,
   SorobanRpc,
   TransactionBuilder,
+  scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
 import { config } from "../config";
@@ -96,4 +99,60 @@ export async function buildTx(
   }
 
   return SorobanRpc.assembleTransaction(tx, simulation).build().toXDR();
+}
+
+/** Read-only source account used for simulation-only contract view calls. */
+export const SIMULATION_ONLY_SOURCE =
+  "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+/**
+ * Simulate a contract view call and decode its return value.
+ *
+ * Returns `null` when the contract rejects the call (for example `NotFound` on
+ * a missing dispute) so callers can answer "not found" without treating it as
+ * an RPC outage. A transport failure is surfaced as a typed 503 instead.
+ */
+export async function readContractView(
+  contractId: string,
+  method: string,
+  args: xdr.ScVal[] = [],
+  server: SorobanRpc.Server = sorobanServer,
+): Promise<unknown | null> {
+  let tx;
+  try {
+    tx = new TransactionBuilder(new Account(SIMULATION_ONLY_SOURCE, "0"), {
+      fee: BASE_FEE,
+      networkPassphrase,
+    })
+      .addOperation(new Contract(contractId).call(method, ...args))
+      .setTimeout(30)
+      .build();
+  } catch (err) {
+    throw new AppError(
+      500,
+      `Could not build ${method} read: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let simulation: Awaited<ReturnType<SorobanRpc.Server["simulateTransaction"]>>;
+  try {
+    simulation = await server.simulateTransaction(tx);
+  } catch (err) {
+    throw new AppError(
+      503,
+      `Soroban RPC is unavailable while reading ${method}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      "SERVICE_UNAVAILABLE",
+    );
+  }
+
+  if (!simulation || "error" in simulation) return null;
+  const retval = (simulation as { result?: { retval?: xdr.ScVal } }).result?.retval;
+  if (!retval) return null;
+  try {
+    return scValToNative(retval);
+  } catch {
+    return null;
+  }
 }

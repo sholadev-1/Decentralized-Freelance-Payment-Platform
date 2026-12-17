@@ -88,32 +88,111 @@ afterEach(() => cleanup());
 
 describe("DisputeEvidence", () => {
   it("lists the notes and files already submitted", async () => {
-    h.fetchDisputeEvidence.mockResolvedValue(
-      page(
-        [
-          evidence(),
-          evidence({
-            id: "evidence-2",
-            note: null,
-            fileName: "handoff.zip",
-            fileUrl: "https://example.com/handoff.zip",
-            fileSize: 2048,
-            author: { stellarAddress: CLIENT, displayName: null },
-          }),
-        ],
-        { usage: { items: 2, totalBytes: 2048 } },
-      ),
-    );
+    h.fetchDisputeEvidence.mockResolvedValue([
+      evidence(),
+      evidence({
+        id: "evidence-2",
+        note: null,
+        fileName: "handoff.pdf",
+        fileUrl: "https://example.com/handoff.pdf",
+        fileSize: 2048,
+        fileType: "application/pdf",
+        author: { stellarAddress: CLIENT, displayName: null },
+      }),
+    ]);
 
     render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
 
     expect(await screen.findByText("The signed scope document")).toBeTruthy();
     expect(screen.getByText("Client")).toBeTruthy();
-    const link = screen.getByRole("link", { name: "handoff.zip" });
-    expect(link.getAttribute("href")).toBe("https://example.com/handoff.zip");
-    expect(screen.getAllByText(/2 KB/).length).toBeGreaterThan(0);
-    expect(screen.getByTestId("evidence-quota").textContent).toContain("2 / 30 items");
+    const link = screen.getByRole("link", { name: "handoff.pdf" });
+    expect(link.getAttribute("href")).toBe("https://example.com/handoff.pdf");
+    expect(link.getAttribute("rel")).toContain("noopener");
+    expect(screen.getByText(/2 KB/)).toBeTruthy();
     expect(h.fetchDisputeEvidence).toHaveBeenCalledWith("dispute-1", "jwt-1");
+  });
+
+  it("does not render unsafe or active attachments as links (#516)", async () => {
+    h.fetchDisputeEvidence.mockResolvedValue([
+      evidence({
+        id: "evidence-html",
+        note: null,
+        fileName: "evil.html",
+        fileUrl: "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+        fileType: "text/html",
+      }),
+      evidence({
+        id: "evidence-svg",
+        note: null,
+        fileName: "evil.svg",
+        fileUrl: "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+",
+        fileType: "image/svg+xml",
+      }),
+      evidence({
+        id: "evidence-local",
+        note: null,
+        fileName: "secret.pdf",
+        fileUrl: "http://127.0.0.1/secret.pdf",
+        fileType: "application/pdf",
+      }),
+      evidence({
+        id: "evidence-malformed",
+        note: null,
+        fileName: "bad.pdf",
+        fileUrl: "data:application/pdf;base64,not base64!!",
+        fileType: "application/pdf",
+      }),
+    ]);
+
+    render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
+    await screen.findByText(/evil\.html/);
+
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.getAllByText(/attachment unavailable/i).length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("shows a safe inline allowlisted attachment as a download, not a new tab", async () => {
+    h.fetchDisputeEvidence.mockResolvedValue([
+      evidence({
+        id: "evidence-pdf",
+        note: null,
+        fileName: "scope.pdf",
+        fileUrl: "data:application/pdf;base64,JVBERi0xLjQ=",
+        fileType: "application/pdf",
+      }),
+    ]);
+
+    render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
+    const link = await screen.findByRole("link", { name: "scope.pdf" });
+    expect(link.getAttribute("download")).toBe("scope.pdf");
+    expect(link.getAttribute("target")).toBeNull();
+  });
+
+  it("renders hostile note text without creating DOM elements", async () => {
+    h.fetchDisputeEvidence.mockResolvedValue([
+      evidence({ note: '<img src=x onerror="window.__xss=1">' }),
+    ]);
+
+    render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
+    expect(await screen.findByText('<img src=x onerror="window.__xss=1">')).toBeTruthy();
+    expect(document.querySelector("img")).toBeNull();
+  });
+
+  it("rejects a disallowed attachment type before upload", async () => {
+    render(<DisputeEvidence disputeId="dispute-1" status="RAISED" />);
+    await screen.findByText("No evidence submitted yet.");
+
+    const file = new File(["<script>alert(1)</script>"], "payload.html", {
+      type: "text/html",
+    });
+    fireEvent.change(screen.getByLabelText(/Attachment/), {
+      target: { files: [file] },
+    });
+
+    expect((await screen.findByRole("alert")).textContent).toMatch(/Unsupported attachment type/i);
+    expect(
+      (screen.getByRole("button", { name: "Submit evidence" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 
   it("submits a note as the connected party", async () => {

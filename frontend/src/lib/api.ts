@@ -1071,6 +1071,11 @@ export interface DisputeApi {
   onChainId: string | number | null;
   status: string;
   reason: string;
+  raiseTxHash?: string | null;
+  resolvedTxHash?: string | null;
+  resolvedByAddress?: string | null;
+  onChainVerifiedAt?: string | null;
+  verificationEvidence?: Record<string, unknown> | null;
 }
 
 /**
@@ -1088,9 +1093,9 @@ export interface DisputeApi {
  * API-first integrators follow.
  */
 export async function createDispute(
-  input: { jobId: string; reason: string },
+  input: { jobId: string; reason: string; txHash?: string },
   token: string,
-): Promise<{ dispute: DisputeApi; xdr: string }> {
+): Promise<{ dispute: DisputeApi; xdr: string | null }> {
   const res = await fetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes`,
@@ -1104,8 +1109,13 @@ export async function createDispute(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not record the dispute (HTTP ${res.status})`);
-  return (await res.json()) as { dispute: DisputeApi; xdr: string };
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => null);
+    throw new Error(
+      extractErrorMessage(errorData, `Could not record the dispute (HTTP ${res.status})`),
+    );
+  }
+  return (await res.json()) as { dispute: DisputeApi; xdr: string | null };
 }
 
 /**
@@ -1120,6 +1130,7 @@ export async function linkDisputeId(
   disputeId: string,
   onChainId: number | bigint,
   token: string,
+  txHash?: string,
 ): Promise<DisputeApi> {
   const res = await fetchWithAuth(
     undefined,
@@ -1130,11 +1141,19 @@ export async function linkDisputeId(
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ onChainId: Number(onChainId) }),
+      body: JSON.stringify({
+        onChainId: Number(onChainId),
+        ...(txHash ? { txHash } : {}),
+      }),
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not record the dispute id (HTTP ${res.status})`);
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => null);
+    throw new Error(
+      extractErrorMessage(errorData, `Could not record the dispute id (HTTP ${res.status})`),
+    );
+  }
   return (await res.json()) as DisputeApi;
 }
 
@@ -1175,6 +1194,52 @@ export async function requestDisputeResolve(
     );
   }
   return (await res.json()) as { xdr: string };
+}
+
+/**
+ * Recover a dispute that exists on-chain but is missing or unlinked off-chain
+ * (#515). The API resolves the on-chain id via `dispute_for(escrow)` when not
+ * supplied, verifies ownership, and upserts one row per job.
+ */
+export async function reconcileDispute(
+  input: {
+    jobId: string;
+    reason?: string;
+    onChainId?: number;
+    txHash?: string;
+  },
+  token: string,
+): Promise<{
+  dispute: DisputeApi;
+  reconciled: boolean;
+  onChainId: string;
+  verifiedAt: string;
+}> {
+  const res = await fetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/disputes/reconcile`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    },
+    token,
+  );
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => null);
+    throw new Error(
+      extractErrorMessage(errorData, `Could not recover the dispute (HTTP ${res.status})`),
+    );
+  }
+  return (await res.json()) as {
+    dispute: DisputeApi;
+    reconciled: boolean;
+    onChainId: string;
+    verifiedAt: string;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1226,7 +1291,7 @@ export interface DisputeEvidenceMutation {
 export interface AddDisputeEvidenceInput {
   note?: string;
   fileName?: string;
-  /** An http(s) link or a `data:` URL produced by the browser file picker. */
+  /** A public HTTPS link or a base64 `data:` URL for an allowlisted passive type. */
   fileUrl?: string;
   fileSize?: number;
   fileType?: string;

@@ -50,6 +50,7 @@ const h = vi.hoisted(() => ({
   createDispute: vi.fn(),
   linkDisputeId: vi.fn(),
   requestDisputeResolve: vi.fn(async () => ({ xdr: "resolve-xdr" })),
+  reconcileDispute: vi.fn(),
   // Mounted for a participant once the escrow id resolves to a job id (#64).
   fetchMessages: vi.fn(async () => [] as unknown[]),
   sendMessage: vi.fn(),
@@ -107,6 +108,7 @@ vi.mock("../lib/api", () => ({
   createDispute: h.createDispute,
   linkDisputeId: h.linkDisputeId,
   requestDisputeResolve: h.requestDisputeResolve,
+  reconcileDispute: h.reconcileDispute,
   fetchMessages: h.fetchMessages,
   sendMessage: h.sendMessage,
   markMessagesRead: h.markMessagesRead,
@@ -227,6 +229,14 @@ beforeEach(() => {
   });
   h.linkDisputeId.mockReset();
   h.linkDisputeId.mockResolvedValue({ id: "dispute-1", onChainId: 3 });
+  h.reconcileDispute.mockReset();
+  h.reconcileDispute.mockResolvedValue({
+    dispute: { id: "dispute-1", jobId: "job-1", onChainId: "3", status: "RAISED", reason: "x" },
+    reconciled: true,
+    onChainId: "3",
+    verifiedAt: "2026-12-16T00:00:00.000Z",
+  });
+  localStorage.clear();
   h.fetchDisputeEvidence.mockReset();
   h.fetchDisputeEvidence.mockResolvedValue({
     evidence: [],
@@ -837,11 +847,18 @@ describe("JobDetail opening a dispute", () => {
     // The reason and the returned id land on the same off-chain row.
     await waitFor(() =>
       expect(h.createDispute).toHaveBeenCalledWith(
-        { jobId: "job-1", reason: REASON },
+        { jobId: "job-1", reason: REASON, txHash: "DISPUTEHASH" },
         "jwt-1",
       ),
     );
-    await waitFor(() => expect(h.linkDisputeId).toHaveBeenCalledWith("dispute-1", 3n, "jwt-1"));
+    await waitFor(() =>
+      expect(h.linkDisputeId).toHaveBeenCalledWith(
+        "dispute-1",
+        3n,
+        "jwt-1",
+        "DISPUTEHASH",
+      ),
+    );
 
     const tx = await screen.findByRole("link", { name: /DISPUTEHASH/ });
     expect(tx.getAttribute("href")).toBe("https://stellar.expert/tx/DISPUTEHASH");
@@ -882,6 +899,7 @@ describe("JobDetail opening a dispute", () => {
     expect(h.createDispute).not.toHaveBeenCalled();
     await screen.findByText(/no off-chain record, so the reason was not stored/i);
   });
+
 });
 
 describe("JobDetail dispute evidence (Issue #78)", () => {
@@ -1311,7 +1329,9 @@ describe("JobDetail dispute recovery (#509)", () => {
 
     await waitFor(() => expect(h.escrow.raiseDispute).toHaveBeenCalledWith(7n, REASON));
     await waitFor(() => expect(h.createDispute).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(h.linkDisputeId).toHaveBeenCalledWith("dispute-1", 3n, "jwt-1"));
+    await waitFor(() =>
+      expect(h.linkDisputeId).toHaveBeenCalledWith("dispute-1", 3n, "jwt-1", "RAISEHASH"),
+    );
     expect(h.escrow.openDispute).toHaveBeenCalledTimes(1);
     expect(localStorage.getItem("pending_dispute_recovery")).toBeNull();
   });
@@ -1333,7 +1353,9 @@ describe("JobDetail dispute recovery (#509)", () => {
     expect(h.escrow.raiseDispute).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Resume dispute setup" }));
-    await waitFor(() => expect(h.linkDisputeId).toHaveBeenCalledWith("dispute-1", 3n, "jwt-1"));
+    await waitFor(() =>
+      expect(h.linkDisputeId).toHaveBeenCalledWith("dispute-1", 3n, "jwt-1", "DISPUTEHASH"),
+    );
     expect(h.escrow.openDispute).toHaveBeenCalledTimes(1);
     expect(h.escrow.raiseDispute).not.toHaveBeenCalled();
     expect(h.createDispute).toHaveBeenCalledTimes(2);
@@ -1360,7 +1382,12 @@ describe("JobDetail dispute recovery (#509)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Resume dispute setup" }));
 
     await waitFor(() => expect(h.linkDisputeId).toHaveBeenCalledTimes(2));
-    expect(h.linkDisputeId).toHaveBeenLastCalledWith("dispute-1", 3n, "jwt-1");
+    expect(h.linkDisputeId).toHaveBeenLastCalledWith(
+      "dispute-1",
+      3n,
+      "jwt-1",
+      "DISPUTEHASH",
+    );
     expect(h.createDispute).toHaveBeenCalledTimes(1);
     expect(h.escrow.openDispute).toHaveBeenCalledTimes(1);
     expect(h.escrow.raiseDispute).not.toHaveBeenCalled();

@@ -913,7 +913,11 @@ export async function dispatchEvent(
       await handleRefunded(store as unknown as DisputeLifecycleStores, data);
       break;
     case "raised":
-      await handleRaised(store as unknown as DisputeLifecycleStores, data);
+      await handleRaised(
+        store as unknown as DisputeLifecycleStores,
+        data,
+        event.txHash ?? null,
+      );
       break;
     case "approved":
       await handleApproved(data, store, event);
@@ -1369,11 +1373,13 @@ export interface DisputeLifecycleStores {
         raisedByAddress: string;
         reason: string;
         status?: DisputeStatus;
+        raiseTxHash?: string;
       };
       update: {
         onChainId: bigint;
         raisedByAddress: string;
         status?: DisputeStatus;
+        raiseTxHash?: string;
       };
     }): Promise<unknown>;
     updateMany(args: {
@@ -1533,6 +1539,9 @@ export async function handleResolved(
     disputeData.resolutionLedger = event.ledger;
     disputeData.resolutionTxHash = event.txHash ?? null;
     disputeData.resolutionEventId = event.id ?? null;
+    if (event.txHash) {
+      disputeData.resolvedTxHash = event.txHash;
+    }
   }
   await store.dispute.updateMany({
     where: { job: { escrowId } },
@@ -1814,6 +1823,7 @@ export async function handleRefunded(
 export async function handleRaised(
   db: DisputeLifecycleStores,
   data: Record<string, unknown>,
+  txHash: string | null = null,
 ): Promise<void> {
   const escrowId = asBigInt(data.escrow_id);
   const disputeId = asBigInt(data.dispute_id);
@@ -1823,19 +1833,22 @@ export async function handleRaised(
   if (!job) return;
 
   await db.dispute.upsert({
-    where: { jobId: job.id },      create: {
-        onChainId: disputeId,
-        jobId: job.id,
-        raisedByAddress: String(data.raised_by ?? ""),
-        reason: "",
-        // `raised` is the confirmation; a row created here is real, not PENDING.
-        status: "RAISED",
-      },
-      update: {
-        onChainId: disputeId,
-        raisedByAddress: String(data.raised_by ?? ""),
-        status: "RAISED",
-      },
+    where: { jobId: job.id },
+    create: {
+      onChainId: disputeId,
+      jobId: job.id,
+      raisedByAddress: String(data.raised_by ?? ""),
+      reason: "",
+      // `raised` is the confirmation; a row created here is real, not PENDING.
+      status: "RAISED",
+      ...(txHash ? { raiseTxHash: txHash } : {}),
+    },
+    update: {
+      onChainId: disputeId,
+      raisedByAddress: String(data.raised_by ?? ""),
+      status: "RAISED",
+      ...(txHash ? { raiseTxHash: txHash } : {}),
+    },
   });
 }
 

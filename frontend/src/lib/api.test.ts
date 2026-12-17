@@ -638,14 +638,14 @@ describe("createDispute", () => {
     expect(JSON.parse(init.body as string)).toEqual({ jobId: "job-1", reason: "late" });
   });
 
-  it("throws with the status when the API refuses to record it", async () => {
+  it("throws the server's reason when the API refuses to record it", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(JSON.stringify({ error: "nope" }), { status: 403 })),
     );
 
     await expect(createDispute({ jobId: "job-1", reason: "late" }, "jwt-1")).rejects.toThrow(
-      /HTTP 403/,
+      "nope",
     );
   });
 });
@@ -675,13 +675,13 @@ describe("linkDisputeId", () => {
     expect(JSON.parse(init.body as string)).toEqual({ onChainId: 3 });
   });
 
-  it("throws with the status when the id cannot be recorded", async () => {
+  it("throws the server's reason when the id cannot be recorded", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(JSON.stringify({ error: "nope" }), { status: 403 })),
     );
 
-    await expect(linkDisputeId("dispute-1", 3n, "jwt-1")).rejects.toThrow(/HTTP 403/);
+    await expect(linkDisputeId("dispute-1", 3n, "jwt-1")).rejects.toThrow("nope");
   });
 });
 

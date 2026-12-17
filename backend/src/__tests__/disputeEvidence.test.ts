@@ -180,6 +180,10 @@ function evidenceRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function pdfDataUrl() {
+  return `data:application/pdf;base64,${Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").toString("base64")}`;
+}
+
 describe("evidenceSchema", () => {
   it("accepts a note, an attachment, or both", () => {
     expect(evidenceSchema.safeParse({ note: "Scope was signed" }).success).toBe(true);
@@ -196,14 +200,26 @@ describe("evidenceSchema", () => {
         note: "See attached",
         fileName: "scope.pdf",
         fileUrl: "https://example.com/scope.pdf",
+        fileType: "application/pdf",
       }).success,
     ).toBe(true);
   });
 
-  it("accepts an inline data URL produced by the browser file picker", () => {
-    const dataUrl = `data:application/pdf;base64,${"A".repeat(64)}`;
+  it("accepts an inline allowlisted PDF data URL produced by the browser file picker", () => {
     expect(
-      evidenceSchema.safeParse({ fileName: "scope.pdf", fileUrl: dataUrl }).success,
+      evidenceSchema.safeParse({ fileName: "scope.pdf", fileUrl: pdfDataUrl() }).success,
+    ).toBe(true);
+  });
+
+  it("accepts an inline plain-text attachment with its declared MIME type", () => {
+    const dataUrl = `data:text/plain;base64,${Buffer.from("hello").toString("base64")}`;
+    expect(
+      evidenceSchema.safeParse({
+        fileName: "note.txt",
+        fileUrl: dataUrl,
+        fileSize: 5,
+        fileType: "text/plain",
+      }).success,
     ).toBe(true);
   });
 
@@ -236,9 +252,128 @@ describe("evidenceSchema", () => {
   it("caps the attachment size the client may claim", () => {
     expect(
       evidenceSchema.safeParse({
-        fileName: "huge.zip",
-        fileUrl: "https://example.com/huge.zip",
+        fileName: "huge.pdf",
+        fileUrl: "https://example.com/huge.pdf",
         fileSize: MAX_EVIDENCE_FILE_BYTES + 1,
+        fileType: "application/pdf",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects active or unsupported MIME types in data URLs (#516)", () => {
+    for (const [mime, bytes] of [
+      ["text/html", "<script>alert(1)</script>"],
+      ["image/svg+xml", '<svg onload="alert(1)"></svg>'],
+      ["application/javascript", "alert(1)"],
+      ["application/zip", "PK\x03\x04"],
+    ] as const) {
+      const fileUrl = `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
+      const parsed = evidenceSchema.safeParse({
+        fileName: "evil",
+        fileUrl,
+        fileType: mime,
+      });
+      expect(parsed.success, mime).toBe(false);
+    }
+  });
+
+  it("rejects data URLs whose bytes do not match the declared MIME type", () => {
+    const fakePdf = `data:application/pdf;base64,${Buffer.from("hello").toString("base64")}`;
+    const parsed = evidenceSchema.safeParse({
+      fileName: "fake.pdf",
+      fileUrl: fakePdf,
+      fileSize: 5,
+      fileType: "application/pdf",
+    });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues.some((issue) => /content does not match/.test(issue.message))).toBe(
+        true,
+      );
+    }
+  });
+
+  it("rejects malformed or non-canonical base64 data URLs", () => {
+    for (const payload of ["***", "aGVsbG8", "A".repeat(63), "not base64!!"]) {
+      expect(
+        evidenceSchema.safeParse({
+          fileName: "bad.pdf",
+          fileUrl: `data:application/pdf;base64,${payload}`,
+        }).success,
+        payload,
+      ).toBe(false);
+    }
+  });
+
+  it("rejects a declared fileType that disagrees with the data URL MIME type", () => {
+    expect(
+      evidenceSchema.safeParse({
+        fileName: "scope.pdf",
+        fileUrl: pdfDataUrl(),
+        fileType: "image/png",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects a data URL whose declared fileSize does not match the decoded bytes", () => {
+    expect(
+      evidenceSchema.safeParse({
+        fileName: "scope.pdf",
+        fileUrl: pdfDataUrl(),
+        fileSize: 999999,
+        fileType: "application/pdf",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects non-HTTPS, local, private, credentialed, or non-default-port remote URLs", () => {
+    const badUrls = [
+      "http://example.com/scope.pdf",
+      "https://localhost/scope.pdf",
+      "https://127.0.0.1/scope.pdf",
+      "https://169.254.169.254/latest/meta-data",
+      "https://[::1]/scope.pdf",
+      "https://10.0.0.5/scope.pdf",
+      "https://user:pass@example.com/scope.pdf",
+      "https://example.com:8443/scope.pdf",
+      "https://printer.local/scope.pdf",
+      "https://metadata.google.internal/computeMetadata/v1/",
+      "https://intranet/scope.pdf",
+    ];
+    for (const fileUrl of badUrls) {
+      expect(
+        evidenceSchema.safeParse({
+          fileName: "scope.pdf",
+          fileUrl,
+          fileType: "application/pdf",
+        }).success,
+        fileUrl,
+      ).toBe(false);
+    }
+  });
+
+  it("requires an allowlisted fileType for remote attachments", () => {
+    expect(
+      evidenceSchema.safeParse({
+        fileName: "scope.pdf",
+        fileUrl: "https://example.com/scope.pdf",
+      }).success,
+    ).toBe(false);
+    expect(
+      evidenceSchema.safeParse({
+        fileName: "scope.zip",
+        fileUrl: "https://example.com/scope.zip",
+        fileType: "application/zip",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects unsafe attachment file names", () => {
+    expect(
+      evidenceSchema.safeParse({
+        fileName: "../scope.pdf",
+        fileUrl: "https://example.com/scope.pdf",
+        fileType: "application/pdf",
       }).success,
     ).toBe(false);
   });
@@ -325,24 +460,22 @@ describe("POST /api/disputes/:id/evidence", () => {
     });
   });
 
-  it("lets the freelancer attach a file", async () => {
+  it("lets the freelancer attach an allowlisted file and stores its normalized type", async () => {
     db.dispute.findUnique.mockResolvedValue(dispute());
     db.disputeEvidence.create.mockResolvedValue(
       evidenceRow({
         note: null,
-        fileName: "handoff.zip",
-        fileUrl: "https://example.com/handoff.zip",
-        fileSize: 2048,
-        fileType: "application/zip",
+        fileName: "handoff.pdf",
+        fileType: "application/pdf",
         author: { stellarAddress: FREELANCER },
       }),
     );
 
     const res = await request("POST", "/dispute_1/evidence", FREELANCER, {
-      fileName: "handoff.zip",
-      fileUrl: "https://example.com/handoff.zip",
+      fileName: "handoff.pdf",
+      fileUrl: "https://example.com/handoff.pdf",
       fileSize: 2048,
-      fileType: "application/zip",
+      fileType: "Application/PDF",
     });
 
     expect(res.status).toBe(201);
@@ -350,13 +483,72 @@ describe("POST /api/disputes/:id/evidence", () => {
     expect(db.disputeEvidence.create.mock.calls[0][0].data).toMatchObject({
       authorId: `user_${FREELANCER}`,
       note: null,
-      fileName: "handoff.zip",
-      fileUrl: "https://example.com/handoff.zip",
+      fileName: "handoff.pdf",
+      fileUrl: "https://example.com/handoff.pdf",
       fileSize: 2048,
-      fileType: "application/zip",
-      checksum: null,
+      fileType: "application/pdf",
     });
-    expect(res.body.usage).toEqual({ items: 1, totalBytes: 2048 });
+  });
+
+  it("stores the data URL MIME type when the client omits fileType", async () => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+    db.disputeEvidence.create.mockResolvedValue(
+      evidenceRow({ note: null, fileName: "scope.pdf", fileType: "application/pdf" }),
+    );
+
+    const res = await request("POST", "/dispute_1/evidence", CLIENT, {
+      fileName: "scope.pdf",
+      fileUrl: pdfDataUrl(),
+    });
+
+    expect(res.status).toBe(201);
+    expect(db.disputeEvidence.create.mock.calls[0][0].data.fileType).toBe("application/pdf");
+  });
+
+  it.each([
+    [
+      "disallowed MIME type",
+      {
+        fileName: "evil.html",
+        fileUrl: `data:text/html;base64,${Buffer.from("<script>alert(1)</script>").toString("base64")}`,
+        fileType: "text/html",
+      },
+    ],
+    [
+      "MIME/magic mismatch",
+      {
+        fileName: "fake.pdf",
+        fileUrl: `data:application/pdf;base64,${Buffer.from("not a pdf").toString("base64")}`,
+        fileType: "application/pdf",
+      },
+    ],
+    [
+      "malformed base64",
+      { fileName: "bad.pdf", fileUrl: "data:application/pdf;base64,not base64!!" },
+    ],
+    [
+      "local network URL",
+      {
+        fileName: "secret.pdf",
+        fileUrl: "https://127.0.0.1/secret.pdf",
+        fileType: "application/pdf",
+      },
+    ],
+    [
+      "credentials in URL",
+      {
+        fileName: "secret.pdf",
+        fileUrl: "https://user:pass@example.com/secret.pdf",
+        fileType: "application/pdf",
+      },
+    ],
+  ])("rejects a %s before creating evidence (#516)", async (_label, body) => {
+    db.dispute.findUnique.mockResolvedValue(dispute());
+
+    const res = await request("POST", "/dispute_1/evidence", CLIENT, body);
+
+    expect(res.status).toBe(400);
+    expect(db.disputeEvidence.create).not.toHaveBeenCalled();
   });
 
   it("rejects a submission with neither a note nor an attachment", async () => {

@@ -984,6 +984,10 @@ interface FakeDispute {
   reason: string;
   status: "RAISED" | "RESOLVED";
   resolvedAt: Date | null;
+  clientShare?: string | null;
+  freelancerShare?: string | null;
+  resolvedTxHash?: string | null;
+  raiseTxHash?: string | null;
 }
 
 interface FakeJob {
@@ -1145,6 +1149,7 @@ function makeStore(
         if (existing) {
           if (create.onChainId !== undefined) existing.onChainId = create.onChainId;
           if (create.raisedByAddress) existing.raisedByAddress = create.raisedByAddress;
+          if (create.raiseTxHash) existing.raiseTxHash = create.raiseTxHash;
           return existing;
         }
         const job = byId(create.jobId);
@@ -1156,6 +1161,7 @@ function makeStore(
           reason: create.reason ?? "",
           status: create.status ?? "RAISED",
           resolvedAt: create.resolvedAt ?? null,
+          ...(create.raiseTxHash ? { raiseTxHash: create.raiseTxHash } : {}),
         };
         job.disputes.push(created);
         return created;
@@ -1298,15 +1304,23 @@ describe("dispatchEvent", () => {
     ];
 
     await dispatchEvent(
-      makeTopicEvent("resolved", 7n, {
-        client_share: nativeToScVal(0n, { type: "i128" }),
-        freelancer_share: nativeToScVal(20_000_000n, { type: "i128" }),
-      }),
+      {
+        ...makeTopicEvent("resolved", 7n, {
+          client_share: nativeToScVal(0n, { type: "i128" }),
+          freelancer_share: nativeToScVal(20_000_000n, { type: "i128" }),
+        }),
+        txHash: "resolved-tx-hash",
+      },
       makeStore(jobs),
     );
 
     expect(jobs[0].status).toBe("COMPLETED");
-    expect(jobs[0].disputes[0]).toMatchObject({ status: "RESOLVED" });
+    expect(jobs[0].disputes[0]).toMatchObject({
+      status: "RESOLVED",
+      clientShare: "0",
+      freelancerShare: "2",
+      resolvedTxHash: "resolved-tx-hash",
+    });
     expect(jobs[0].milestones.map((m) => m.status)).toEqual(["RELEASED", "RELEASED"]);
     // `escrow.resolve` sets every on-chain milestone's released_amount to its
     // full amount; the mirror has to do the same, or a resolved escrow's
@@ -1416,10 +1430,13 @@ describe("dispatchEvent", () => {
   it("records a raised dispute once, even when the event is replayed", async () => {
     const jobs = [fakeJob()];
     const store = makeStore(jobs);
-    const event = makeTopicEvent("raised", 7n, {
-      dispute_id: nativeToScVal(3n, { type: "u64" }),
-      raised_by: Address.fromString(ALICE).toScVal(),
-    });
+    const event = {
+      ...makeTopicEvent("raised", 7n, {
+        dispute_id: nativeToScVal(3n, { type: "u64" }),
+        raised_by: Address.fromString(ALICE).toScVal(),
+      }),
+      txHash: "raise-tx-hash",
+    };
 
     await dispatchEvent(event, store);
     await dispatchEvent(event, store);
@@ -1432,6 +1449,7 @@ describe("dispatchEvent", () => {
         reason: "",
         status: "RAISED",
         resolvedAt: null,
+        raiseTxHash: "raise-tx-hash",
       },
     ]);
   });

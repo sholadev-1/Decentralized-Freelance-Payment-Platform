@@ -223,6 +223,19 @@ model Dispute {
   lastApprovalLedger       Int?
   lastApprovalTxHash       String?
   resolvedAt               DateTime?
+  /// Hash of the transaction that created this on-chain dispute (reported by
+  /// the client after `dispute.raise`); useful for audit/recovery (#515).
+  raiseTxHash              String?
+  /// Confirmed resolution transaction hash. Only written after the transaction
+  /// is verified on-chain or the indexer sees the resolved event (#513).
+  resolvedTxHash           String?       @unique
+  /// Arbitrator/actor whose confirmed `dispute.arbitrate` resolved the dispute.
+  resolvedByAddress        String?
+  /// When the sync/reconcile endpoint last proved the on-chain link (#514).
+  onChainVerifiedAt        DateTime?
+  /// Snapshot of the on-chain ownership check (dispute id, escrow contract,
+  /// raised_by, dispute_for mapping) recorded at verification time (#514).
+  verificationEvidence     Json?
   createdAt                DateTime      @default(now())
 
   /// Notes and attachments each party submitted before arbitration (#78).
@@ -230,9 +243,42 @@ model Dispute {
   /// Indexed on-chain arbitrator approvals for this dispute (#519).
   approvals        DisputeApproval[]
 
+  /// Resolution attempts (pending/confirmed/failed/rejected) for this dispute (#513).
+  resolutionAttempts DisputeResolutionAttempt[]
+
   // No @@index([jobId]): GET /api/jobs/:id `include: { disputes: true }` and the
   // indexer's `dispute.updateMany({ where: { job: { escrowId } } })` both read by
   // jobId, and the unique constraint above is that index.
+}
+
+/// A resolution request. `POST /:id/resolve` records a PENDING attempt (it does
+/// not mutate the dispute); `POST /:id/resolve/confirm` verifies the submitted
+/// transaction and only then finalizes the dispute (#513).
+model DisputeResolutionAttempt {
+  id                  String                  @id @default(cuid())
+  disputeId           String
+  dispute             Dispute                 @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  requestedByAddress  String
+  clientShare         Decimal                 @db.Decimal(36, 18)
+  freelancerShare     Decimal                 @db.Decimal(36, 18)
+  clientShareBase     String
+  freelancerShareBase String
+  status              ResolutionAttemptStatus @default(PENDING)
+  txHash              String?                 @unique
+  failureReason       String?
+  createdAt           DateTime                @default(now())
+  updatedAt           DateTime                @updatedAt
+  confirmedAt         DateTime?
+
+  @@index([disputeId, status])
+  @@index([disputeId, createdAt])
+}
+
+enum ResolutionAttemptStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+  REJECTED
 }
 
 enum DisputeStatus {

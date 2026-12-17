@@ -53,8 +53,10 @@ import {
 } from "./routes/escrow";
 import {
   approveSchema,
+  confirmResolutionSchema,
   evidenceSchema,
   raiseSchema,
+  reconcileSchema,
   resolveSchema,
   syncSchema as disputeSyncSchema,
 } from "./routes/disputes";
@@ -188,6 +190,11 @@ const dispute = registry.register(
     status: disputeStatus,
     clientShare: z.string().nullable(),
     freelancerShare: z.string().nullable(),
+    raiseTxHash: z.string().nullable().optional(),
+    resolvedTxHash: z.string().nullable().optional(),
+    resolvedByAddress: z.string().nullable().optional(),
+    onChainVerifiedAt: z.string().datetime().nullable().optional(),
+    verificationEvidence: z.record(z.string(), z.unknown()).nullable().optional(),
     createdAt: z.string().datetime(),
     resolvedAt: z.string().datetime().nullable(),
   }),
@@ -1101,15 +1108,47 @@ registry.registerPath({
   method: "post",
   path: "/api/disputes",
   tags: ["Disputes"],
-  summary: "Record a dispute and build escrow.open_dispute",
+  summary: "Record a dispute and build escrow.open_dispute (idempotent per job)",
   security: auth,
   request: { body: { content: { "application/json": { schema: raiseSchema } } } },
   responses: {
-    201: json(z.object({ dispute, xdr: z.string() }), "The dispute row and its unsigned transaction"),
+    201: json(
+      z.object({ dispute, xdr: z.string().nullable() }),
+      "The dispute row and its unsigned transaction (xdr is null when an existing row is returned)",
+    ),
     400: errors[400],
     401: errors[401],
     403: errors[403],
     404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/disputes/reconcile",
+  tags: ["Disputes"],
+  summary: "Recover or link the on-chain dispute for a job",
+  description:
+    "Resolves the dispute id from the request or `dispute_for(escrow)`, verifies on-chain ownership, and upserts one dispute row per job. Idempotent and conflict-safe.",
+  security: auth,
+  request: {
+    body: { content: { "application/json": { schema: reconcileSchema } } },
+  },
+  responses: {
+    200: json(
+      z.object({
+        dispute,
+        reconciled: z.boolean(),
+        onChainId: z.string(),
+        verifiedAt: z.string().datetime(),
+      }),
+      "The reconciled dispute",
+    ),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    409: errors[409],
   },
 });
 
@@ -1254,13 +1293,19 @@ registry.registerPath({
   method: "post",
   path: "/api/disputes/{id}/sync",
   tags: ["Disputes"],
-  summary: "Record the on-chain dispute id",
+  summary: "Verify and record the on-chain dispute id",
   security: auth,
   request: {
     params: z.object({ id: z.string() }),
     body: { content: { "application/json": { schema: disputeSyncSchema } } },
   },
-  responses: { 200: json(dispute, "The updated dispute"), 401: errors[401], 403: errors[403], 404: errors[404] },
+  responses: {
+    200: json(dispute, "The updated dispute"),
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    409: errors[409],
+  },
 });
 
 registry.registerPath({
@@ -1288,20 +1333,46 @@ registry.registerPath({
   method: "post",
   path: "/api/disputes/{id}/resolve",
   tags: ["Disputes"],
-  summary: "Build dispute.arbitrate (arbitrator only)",
+  summary: "Record a pending resolution intent and build dispute.arbitrate (arbitrator only)",
+  description:
+    "Validates the shares against the escrow's on-chain remaining balance and stores a pending resolution attempt. The dispute is not marked RESOLVED until POST /{id}/resolve/confirm verifies the transaction.",
   security: auth,
   request: {
     params: z.object({ id: z.string() }),
     body: { content: { "application/json": { schema: resolveSchema } } },
   },
   responses: {
-    200: json(unsignedTransaction, "Unsigned transaction"),
+    200: json(
+      z.object({ xdr: z.string(), attempt: z.object({ id: z.string(), status: z.string() }).optional() }),
+      "Unsigned transaction and the pending resolution attempt",
+    ),
     400: errors[400],
     401: errors[401],
     403: errors[403],
     404: errors[404],
     409: errors[409],
     503: { description: "No arbitrator panel available (empty on-chain panel and no ARBITRATOR_ADDRESSES fallback) — resolution fails closed" },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/disputes/{id}/resolve/confirm",
+  tags: ["Disputes"],
+  summary: "Confirm a resolution transaction on-chain and mark the dispute RESOLVED (arbitrator only)",
+  security: auth,
+  request: {
+    params: z.object({ id: z.string() }),
+    body: { content: { "application/json": { schema: confirmResolutionSchema } } },
+  },
+  responses: {
+    200: json(dispute, "The resolved dispute"),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    409: errors[409],
+    503: { description: "Soroban RPC unavailable or arbitrator panel not configured" },
   },
 });
 
